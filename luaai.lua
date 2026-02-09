@@ -36,6 +36,10 @@ return {
     name = 'RaptorsAI',
     desc = 'Raptor Defence'
   },
+  {
+    name = 'LLM_AI',
+    desc = 'LLM-powered AI (experimental)'
+  },
 }
 
 --------------------------------------------------------------------------------
