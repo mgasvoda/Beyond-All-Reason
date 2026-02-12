@@ -1,145 +1,145 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository. The primary focus is **LLM AI development** for Beyond All Reason.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview
 
-Beyond All Reason (BAR) is an open-source RTS game built on the **Recoil Engine** (a Spring Engine fork). This repository contains the game mod — all Lua game logic, unit definitions, UI widgets, and assets. All code targets **Lua 5.1**. The engine loads this directory (`.sdd` package) at runtime.
+Beyond All Reason (BAR) is an open-source RTS game mod built on the Recoil engine (a Spring RTS fork). This repository contains the game logic, UI, assets, and configuration — everything except the engine itself. All game code is Lua 5.1.
 
-## Development Setup
+## AI Policy
 
-1. Install BAR from https://www.beyondallreason.info/download
-2. Create `devmode.txt` in the BAR install data directory
-3. Clone this repo into `data/games/BAR.sdd` (with `--recurse-submodules`)
-4. In-game: Settings > Developer > Singleplayer > select "Beyond All Reason Dev"
-5. Launch a skirmish with "LLM_AI" as an AI opponent to test
+**AI-assisted code must be disclosed in PRs.** See `AI_POLICY.md` for full details. Key points:
+- State which AI tools were used and the extent of assistance
+- All AI code must be human-verified and tested with attached artifacts (screenshots/recordings)
+- Undisclosed AI usage results in PR closure; repeated misuse leads to bans
+- AI-generated media (art, images, audio) is prohibited
 
-## LLM AI System
+## Commands
 
-### Key Files
-
-| File | Purpose |
-|------|---------|
-| `luarules/gadgets/ai/LLM_AI/ai.lua` | Main AI class — state collection, logging, order execution, event handlers |
-| `luarules/gadgets/ai/LLM_AI/boot.lua` | Bootstrap entry point loaded by AILoader |
-| `luaai.lua` | AI registration (engine discovers available AIs from this file) |
-| `LLM_AI_PLAN.md` | Full implementation plan with architecture, phases, and design decisions |
-| `luarules/configs/BARb/ARCHITECTURE.md` | BARb AI architecture notes (reference for understanding the existing strong AI) |
-
-### Architecture
-
-The LLM AI runs as an **unsynced gadget** via `AILoader.lua`. It extends `ShardAI` for lifecycle compatibility. Orders flow through the `@Shard[STGO]` protocol:
-
-```
-LLM_AI (unsynced) → Spring.SendLuaRulesMsg(@Shard[STGO]...) → AILoader (synced) → Spring.GiveOrderToUnit()
-```
-
-Future phases add a **widget relay** (`io.open()` only works in LuaUI) for bidirectional file-based IPC with an external Python bridge that calls the LLM API. See `LLM_AI_PLAN.md` for the full architecture diagram.
-
-### Current State (Phase 0)
-
-Minimal validation AI that:
-- Logs game state as JSON via `Spring.Echo()` with `[LLMAI]` tag
-- Detects commander and faction automatically
-- Builds one mex on the nearest available metal spot
-- Logs all events (unit created/built/died, enemy spotted, etc.)
-- Periodic state snapshots every 300 frames (10s)
-
-### Order Protocol (STGO)
-
-```
-@Shard[STGO]&id:UNITID&cmd:CMDID&parameters:x,y,z&options:0&method:1-1[STGO]Shard@
-```
-- Build command: `cmd` = negative UnitDefID, `parameters` = `x,y,z,facing`
-- method `1-1` = single unit + single command, `1-2` = unit array + single cmd, `2-1` = single unit + cmd array
-
-### Synced vs Unsynced
-
-- **Synced code**: Deterministic game logic. Orders execute here. No VFS.RAW, no io.open.
-- **Unsynced code**: AI decisions, UI. Has VFS.RAW access. AI runs here via AILoader.
-- **Widgets (LuaUI)**: Client-side. Has `io.open()` for file I/O. Needed for external bridge communication.
-
-## Game Log Analysis
-
-### Log Location
-
-Engine log: `../../infolog.txt` (relative to BAR.sdd, typically `data/infolog.txt`)
-
-**Caution**: `infolog.txt` is overwritten on each engine start. Extract logs after each game.
-
-### Extracting AI Logs
-
+### Linting
 ```bash
-tools/extract_llmai_logs.sh                    # Extract [LLMAI] lines to data/llmai_logs/
-tools/extract_llmai_logs.sh /path/to/infolog   # Custom infolog path
+luacheck luaui luarules
 ```
+Configured via `.luacheckrc`. Uses Lua 5.1 with Spring engine globals (Spring, VFS, gl, GL, UnitDefs, etc.).
 
-Saves timestamped files to `data/llmai_logs/llmai_YYYYMMDD_HHMMSS.log`. These contain only `[LLMAI]`-tagged JSON lines, one per event.
-
-### Log Format
-
-Each line: `[t=HH:MM:SS.us][f=FRAME] [LLMAI]{JSON}`
-
-Event types: `init`, `game_start`, `commander_detected`, `commander_idle`, `order_issued`, `unit_created`, `unit_built`, `unit_dead`, `enemy_spotted`, `mex_complete`, `state_snapshot`, `game_end`, `error`
-
-### Analyzing Logs
-
-To review a game, read the latest log from `data/llmai_logs/` or grep `infolog.txt` directly:
+### Testing
 ```bash
-grep '\[LLMAI\]' ../../infolog.txt
+# From repo root - runs headless integration tests via Docker
+docker compose -f tools/headless_testing/docker-compose.yml up
+```
+Tests run on every PR via GitHub Actions. Test files are in `common/testing/` and `luaui/Tests/`.
+
+### Running the game for manual testing
+Requires a BAR installation with `devmode.txt` in the data directory. This repo must be cloned into `data/games/BAR.sdd`. Select "Beyond All Reason Dev" in Settings > Developer > Singleplayer.
+
+## Architecture
+
+### Lua Execution Contexts
+
+The engine provides four isolated Lua environments. **Code in one context cannot directly call code in another.**
+
+| Context | Directory | Purpose | Synced? |
+|---------|-----------|---------|---------|
+| **LuaRules** | `luarules/` | Server-side game logic | Yes (all clients) |
+| **LuaUI** | `luaui/` | Client-side UI and rendering | No (local only) |
+| **LuaGaia** | (via luarules) | Neutral AI features | Yes |
+| **LuaIntro** | `luaintro/` | Menu/intro screens | No |
+
+Communication between LuaRules and LuaUI happens via `SendToUnsynced`/`RecvFromSynced` and `Spring.SendLuaUIMsg`.
+
+### Entry Points
+
+- `init.lua` — Global initialization, loads shared utilities into all contexts
+- `luarules/main.lua` → `luarules/gadgets.lua` — Gadget manager (call-in router)
+- `luaui/main.lua` → `luaui/barwidgets.lua` — Widget manager (call-in router)
+
+When dev mode is active (`Spring.IsDevLuaEnabled()`), files load from disk (`VFS.RAW_FIRST`) instead of archives (`VFS.ZIP_ONLY`).
+
+### Gadgets (Server-side: `luarules/gadgets/`)
+
+Gadgets are server-side plugins that implement game mechanics. Each file follows this pattern:
+
+```lua
+local gadget = gadget ---@type Gadget
+
+function gadget:GetInfo()
+    return { name = "...", desc = "...", layer = 0, enabled = true }
+end
+
+if gadgetHandler:IsSyncedCode() then
+    -- Synced code: runs deterministically on all clients
+else
+    -- Unsynced code: runs only on the local client
+end
 ```
 
-## Performance Patterns
+**Naming conventions:** `cmd_` (commands), `api_` (APIs for other gadgets), `unit_` (unit behavior), `game_` (game rules), `gfx_` (graphics).
 
-- Game runs at **30 FPS**. `AI:Update()` called every frame — throttle with `frame % N`.
-- Cache Spring API as locals: `local spX = Spring.X` (2x faster than global lookup).
-- Reuse tables to avoid GC pressure. Memory limit: 200MB + 50MB per AI.
-- Use `Spring.GetTeamUnits(teamId)` not `GetAllUnits()`.
-- Stagger expensive work: `%15` = 0.5s (idle checks), `%300` = 10s (state snapshots).
+**Shared state between gadgets:** The `GG` (Global Gadget) table. Gadgets expose functions/data via `GG.someFunction = myFunction`.
 
-## Faction Reference
+### Widgets (Client-side: `luaui/Widgets/`)
 
-| Faction | Commander | Mex | Adv Mex |
-|---------|-----------|-----|---------|
-| Armada | armcom | armmex | armmoho |
-| Cortex | corcom | cormex | cormoho |
-| Legion | legcom | legmex | — |
+Widgets are client-side UI plugins. Same pattern as gadgets but with `widget` instead of `gadget`:
 
-Detect correct mex type via commander's `UnitDefs[defId].buildOptions` + `extractsMetal > 0`.
+```lua
+local widget = widget ---@type Widget
 
-## Key Engine APIs
+function widget:GetInfo()
+    return { name = "...", desc = "...", layer = 0, enabled = true }
+end
+```
 
-| API | Use |
-|-----|-----|
-| `Spring.GetTeamUnits(teamId)` | Get all unit IDs for a team |
-| `Spring.GetUnitDefID(unitId)` | Get unit definition ID |
-| `Spring.GetUnitPosition(unitId)` | Get x,y,z position |
-| `Spring.GetUnitHealth(unitId)` | Get current/max health |
-| `Spring.GetUnitCommands(unitId, count)` | Get command queue |
-| `Spring.GetTeamResources(teamId, "metal"/"energy")` | Get resource state |
-| `Spring.TestBuildOrder(defId, x,y,z, facing)` | Check if build position is valid |
-| `Spring.Pos2BuildPos(defId, x,y,z)` | Snap position to build grid |
-| `Spring.SendLuaRulesMsg(msg)` | Send message from unsynced to synced |
-| `Spring.Echo(text)` | Log to infolog.txt / stdout |
+**Shared state between widgets:** The `WG` (Widget Global) table. Example: `WG.FlowUI` provides shared UI drawing functions.
 
-## Reference AIs
+**RML Widgets** (`luaui/RmlWidgets/`): Modern UI components using the RML markup framework.
 
-| AI | Type | Location | Notes |
-|----|------|----------|-------|
-| **BARb** | Circuit AI (C++) | `luarules/configs/BARb/` | Strongest AI, data-driven JSON/AngelScript config |
-| **STAI** | Lua + Shard | `luarules/gadgets/ai/STAI/` | Medium difficulty, good code reference |
-| **SimpleAI** | Lua gadget | `luarules/gadgets/ai_simpleai.lua` | Simplest example |
-| **Shard** | Lua framework | `luarules/gadgets/ai/shard_runtime/` | Base framework STAI/LLM_AI extend |
+### Shared Code (`common/`)
 
-## Gotchas
+Utility functions loaded globally via `init.lua`:
+- `numberfunctions.lua`, `stringFunctions.lua`, `tablefunctions.lua` — Base Lua extensions
+- `springFunctions.lua` — Spring API utilities (available as `Spring.Utilities`)
+- `springOverrides.lua` — Engine function patches
+- `constants.lua` — Game constants
+- `platformFunctions.lua` — OS-specific helpers
 
-- Engine does **not** fire `UnitIdle` for units that never had a command. Poll command queue instead.
-- `SyncOrder` in ShardUnit is deprecated (just warns). Use `SendLuaRulesMsg` with STGO directly.
-- `pairs()` iteration order is non-deterministic — don't rely on it for faction detection.
-- Files loaded via `VFS.Include()` / `shard_include()`, not standard `require`.
+### Modules (`modules/`)
+
+Cross-context shared modules:
+- `i18n/` — Internationalization (available as `Spring.I18N`)
+- `customcommands.lua` — Custom command definitions (available as `Game.CustomCommands`)
+- `lava.lua` — Lava mechanics (available as `Spring.Lava`)
+- `graphics/` — Shared graphics utilities
+
+### Game Data (`gamedata/`)
+
+Engine-parsed definition files:
+- `unitdefs.lua` / `weapondefs.lua` / `featuredefs.lua` — Core game object definitions
+- `modrules.lua` — Global game rules
+- `movedefs.lua` — Unit movement type definitions
+- `armordefs.lua` — Damage type definitions
+- `*_post.lua` — Post-processing hooks that modify definitions after initial parse
+
+### Configuration (`luarules/configs/`, `luaui/configs/`)
+
+Runtime configuration for gadgets and widgets. Includes AI definitions, spawn tables, collision volumes, UI sound effects, etc.
+
+### Game Options
+
+- `modoptions.lua` — All game option definitions (large file, ~90KB)
+- `EngineOptions.lua` — Engine-level option templates
+- Access at runtime via `Spring.GetModOptions()`
 
 ## Code Style
 
-- **Lua 5.1** — tab indentation
-- Follow existing patterns in nearby code
-- Luacheck config (`.luacheckrc`) is intentionally permissive
+- **Indentation:** Tabs (4-space width) per `.editorconfig`
+- **Charset:** UTF-8
+- **Lua version:** 5.1 (configured in `.luacheckrc` and `.luarc.json`)
+- **Spring API localization:** Performance-critical code localizes Spring API calls: `local spGetUnitDefID = Spring.GetUnitDefID`
+- **LSP:** `.luarc.json` configures Lua language server with `recoil-lua-library` for type annotations
+
+## PR Guidelines
+
+- One feature or bug per PR; small PRs preferred
+- PRs merged via squash-and-merge
+- Descriptive PR titles (not vague like "quality of life patch")
+- Attach test artifacts (screenshots/recordings) demonstrating the change works
