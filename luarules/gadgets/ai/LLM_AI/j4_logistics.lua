@@ -249,10 +249,21 @@ end
 function J4Logistics:BuildEnergyWith(builderId)
 	if not builderId or not self.energyDefId then return false end
 
-	local x, _, z = spGetUnitPosition(builderId)
+	-- Anchor energy near the factory/base, not wherever the builder happens to be
+	local x, _, z
+	for fid, _ in pairs(self.ai.units.factories) do
+		if spGetUnitDefID(fid) then
+			x, _, z = spGetUnitPosition(fid)
+			if x then break end
+		end
+	end
+	-- Fallback to builder position if no factory exists yet
+	if not x then
+		x, _, z = spGetUnitPosition(builderId)
+	end
 	if not x then return false end
 
-	-- Build energy in a line extending away from builder toward map center
+	-- Build energy in a line extending away from base toward map center
 	local mapCenterX = Game.mapSizeX * 0.5
 	local mapCenterZ = Game.mapSizeZ * 0.5
 	local dirX = (mapCenterX - x) > 0 and 1 or -1
@@ -452,69 +463,105 @@ function J4Logistics:AssignConstructorTasks()
 end
 
 function J4Logistics:AssignSingleConstructor(conId, conData)
-	-- Priority 0: Build factory when income exceeds factory capacity
-	-- Threshold: need income > (factories + 1) * 8 to justify a new factory
-	local factoryCount = self.ai.unitCount.factories or 0
-	if not self.factoryBuildPending then
-		local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
-		if mInc and mInc > (factoryCount + 1) * 8 then
-			if self:BuildFactoryWith(conId) then
-				conData.task = "build_factory"
-				self.factoryBuildPending = true
-				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_factory" })
-				return
-			end
-		end
-	end
-
-	-- Priority 1: Expand economy (always primary)
-	if self:ConstructorExpandEconomy(conId, conData) then
-		return
-	end
-
-	-- Priority 2: Build nano turret when floating resources
-	if not self.nanoTurretOrdered and self.nanoTurretDefId then
-		local mCur, mStor = spGetTeamResources(self.ai.id, "metal")
-		if mCur and mStor and mStor > 0 and mCur > mStor * 0.8 then
-			if self:BuildNanoTurretNearFactory(conId) then
-				conData.task = "build_nano"
-				return
-			end
-		end
-	end
-end
-
-function J4Logistics:ConstructorExpandEconomy(conId, conData)
 	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
 	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
 
-	-- Priority 1: fix energy stall
+	if conData.role == "base_support" then
+		-- Base support: energy + nano turrets (stays near base)
+		self:AssignBaseSupportTask(conId, conData, mCur, mStor, mInc, eInc, eExp)
+	else
+		-- Expand: mexes + fallback energy (goes outward)
+		self:AssignExpandTask(conId, conData, mCur, mStor, mInc, eInc, eExp)
+	end
+end
+
+-- Base support constructor: energy first, then nanos, stays near factory
+function J4Logistics:AssignBaseSupportTask(conId, conData, mCur, mStor, mInc, eInc, eExp)
+	-- Priority 0: Fix energy stall
 	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
 		if self:BuildEnergyWith(conId) then
 			conData.task = "build_energy"
-			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy" })
-			return true
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "base_support" })
+			return
 		end
 	end
 
-	-- Priority 2: build mexes (front-biased)
-	if self:BuildMexWith(conId, true) then
-		conData.task = "build_mex"
-		self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_mex" })
-		return true
+	-- Priority 1: Build nano turrets when eco supports it
+	if not self.nanoTurretOrdered and self.nanoTurretDefId then
+		local mIncOk = mInc and mInc > (self.nanoTurretCount + 1) * 6
+		local eIncOk = eInc and eExp and eExp > 0 and eInc > eExp * 1.2
+		if mIncOk and eIncOk then
+			if self:BuildNanoTurretNearFactory(conId) then
+				conData.task = "build_nano"
+				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_nano", role = "base_support" })
+				return
+			end
+		end
 	end
 
-	-- Priority 3: build energy if floating metal
+	-- Priority 2: Build energy if floating metal
+	if mCur and mStor and mStor > 0 and mCur > mStor * 0.5 then
+		if self:BuildEnergyWith(conId) then
+			conData.task = "build_energy"
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "base_support" })
+			return
+		end
+	end
+
+	-- Priority 3: Overflow nano turret
+	if not self.nanoTurretOrdered and self.nanoTurretDefId then
+		if mCur and mStor and mStor > 0 and mCur > mStor * 0.8 then
+			if self:BuildNanoTurretNearFactory(conId) then
+				conData.task = "build_nano"
+				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_nano", role = "base_support" })
+				return
+			end
+		end
+	end
+end
+
+-- Expand constructor: mexes first, fallback to energy/nanos
+function J4Logistics:AssignExpandTask(conId, conData, mCur, mStor, mInc, eInc, eExp)
+	-- Priority 0: Build mexes (front-biased, goes outward)
+	if self:BuildMexWith(conId, true) then
+		conData.task = "build_mex"
+		self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_mex", role = "expand" })
+		return
+	end
+
+	-- Priority 1: Fix energy stall
+	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		if self:BuildEnergyWith(conId) then
+			conData.task = "build_energy"
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "expand" })
+			return
+		end
+	end
+
+	-- Priority 2: Build nano turret when eco supports it
+	if not self.nanoTurretOrdered and self.nanoTurretDefId then
+		local mIncOk = mInc and mInc > (self.nanoTurretCount + 1) * 6
+		local eIncOk = eInc and eExp and eExp > 0 and eInc > eExp * 1.2
+		if mIncOk and eIncOk then
+			if self:BuildNanoTurretNearFactory(conId) then
+				conData.task = "build_nano"
+				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_nano", role = "expand" })
+				return
+			end
+		end
+	end
+
+	-- Priority 3: Build energy if floating metal
 	if mCur and mStor and mStor > 0 and mCur > mStor * 0.7 then
 		if self:BuildEnergyWith(conId) then
 			conData.task = "build_energy"
-			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy" })
-			return true
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "expand" })
+			return
 		end
 	end
-
-	return false
 end
+
+-- (Removed: ConstructorExpandEconomy — replaced by role-based AssignBaseSupportTask / AssignExpandTask)
 
 ------------------------------------------------------------------------
 -- Expand Economy (continuous after factory is built)
@@ -709,24 +756,38 @@ function J4Logistics:UnitBuilt(unit, unitDefId, teamId)
 		self.ai:Log("j4_factory_complete", { factory_name = def.name, count = self.ai.unitCount.factories })
 	end
 
-	-- Track nano turret completion
+	-- Track nano turret completion — guard the nearest factory so it auto-assists
 	if self.nanoTurretDefId and defId == self.nanoTurretDefId then
 		self.nanoTurretCount = self.nanoTurretCount + 1
 		self.nanoTurretOrdered = false
+
+		-- Issue guard order on nearest factory so the nano assists production
+		for fid, _ in pairs(self.ai.units.factories) do
+			if spGetUnitDefID(fid) then
+				-- CMD.GUARD = 25
+				self.ai:SendOrder(uid, 25, { fid }, 0)
+				break
+			end
+		end
+
 		self.ai:Log("j4_nano_complete", {
 			nano_name = def.name,
 			count = self.nanoTurretCount,
 		})
 	end
 
-	-- Track constructor completion
+	-- Track constructor completion with role assignment
+	-- First constructor: base_support (energy + nanos, stays near base)
+	-- Additional constructors: expand (mexes, goes outward)
 	if self.ai.units.constructors and self.ai.units.constructors[uid] then
-		self.constructors[uid] = { defId = defId, task = "idle", targetId = nil }
+		local role = self.constructorCount == 0 and "base_support" or "expand"
+		self.constructors[uid] = { defId = defId, task = "idle", targetId = nil, role = role }
 		self.constructorCount = self.constructorCount + 1
 		self.ai:Log("j4_constructor_ready", {
 			unit_id = uid,
 			unit_name = def.name,
 			count = self.constructorCount,
+			role = role,
 		})
 
 		-- Discover nano turret from first constructor's build options

@@ -1,12 +1,13 @@
 -- J1 Production — Factory Build Queue
 -- Manages factory build queues. Polls J2/J4 for current needs each factory idle cycle.
 -- Discovers separate scout and combat unit types from factory build options.
+-- Uses per-factory pending tracking to avoid queue stacking (STGO is async, factory
+-- orders always append, so we must track our own state).
 
 J1Production = class(Module)
 
 local spGetGameFrame = Spring.GetGameFrame
 local spGetUnitDefID = Spring.GetUnitDefID
-local spGetUnitCommands = Spring.GetUnitCommands
 
 function J1Production:Name()
 	return "J1Production"
@@ -17,13 +18,13 @@ function J1Production:internalName()
 end
 
 function J1Production:Init()
-	self.factories = {}       -- {[factoryId] = {defId, scoutDefId, combatDefId, constructorDefId}}
+	self.factories = {}       -- {[factoryId] = {defId, scoutDefId, combatDefId, constructorDefId, pending}}
 	self.totalProduced = 0
 	self.scoutDefId = nil     -- best scout unit discovered (shared across factories)
 	self.combatDefId = nil    -- best combat unit discovered
 	self.constructorDefId = nil -- best constructor unit discovered
-	self.lastBuildFrame = {}  -- {[factoryId] = frame} prevent build order spam
 	self.pendingBuilds = { scout = 0, constructor = 0 }  -- in-production counts
+	self.unitToFactory = {}   -- {[unitId] = factoryId} maps in-construction units to their factory
 
 	self.ai:Log("j1_init", {})
 end
@@ -99,6 +100,7 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 		scoutDefId = bestScoutDefId,
 		combatDefId = bestCombatDefId,
 		constructorDefId = bestConDefId,
+		pending = false,  -- true when we've sent a build order, cleared on UnitBuilt
 	}
 
 	-- Set global best if not yet set
@@ -130,8 +132,8 @@ end
 -- Factory Production
 ------------------------------------------------------------------------
 
-function J1Production:FillFactory(factoryId, factoryData)
-	-- Poll modules for current production needs
+function J1Production:GetBestProductionNeed()
+	-- Poll modules for current production needs (scouts, constructors)
 	local bestNeed = nil
 
 	-- Poll J2 (intelligence) for scout needs
@@ -150,9 +152,10 @@ function J1Production:FillFactory(factoryId, factoryData)
 		end
 	end
 
-	-- Default to combat if no module has a need
-	local category = bestNeed and bestNeed.category or "combat"
+	return bestNeed
+end
 
+function J1Production:BuildUnit(factoryId, factoryData, category)
 	-- Resolve unit def for the category
 	local unitDefId
 	if category == "scout" then
@@ -168,6 +171,7 @@ function J1Production:FillFactory(factoryId, factoryData)
 	-- Factory build order: cmd = -unitDefId, params = 0,0,0,0
 	self.ai:SendOrder(factoryId, -unitDefId, { 0, 0, 0, 0 }, 0)
 	self.totalProduced = self.totalProduced + 1
+	factoryData.pending = true
 
 	-- Track pending builds for triage de-duplication
 	if category == "scout" or category == "constructor" then
@@ -194,25 +198,32 @@ function J1Production:Update()
 		-- Verify factory is still alive
 		if not spGetUnitDefID(factoryId) then
 			self.factories[factoryId] = nil
-			self.lastBuildFrame[factoryId] = nil
-		else
-			-- Check if factory is idle (no queued commands)
-			local cmds = spGetUnitCommands(factoryId, 1)
-			if cmds and #cmds == 0 then
-				-- Brief cooldown to prevent double-ordering on same frame
-				local lastFrame = self.lastBuildFrame[factoryId] or 0
-				if frame - lastFrame >= 30 then
-					self:FillFactory(factoryId, factoryData)
-					self.lastBuildFrame[factoryId] = frame
-				end
+		elseif not factoryData.pending then
+			-- No pending build for this factory — decide what to build next
+			local bestNeed = self:GetBestProductionNeed()
+			if bestNeed then
+				self:BuildUnit(factoryId, factoryData, bestNeed.category)
+			else
+				self:BuildUnit(factoryId, factoryData, "combat")
 			end
 		end
+		-- If pending, do nothing — wait for UnitBuilt to clear it
 	end
 end
 
 ------------------------------------------------------------------------
 -- Event Handlers
 ------------------------------------------------------------------------
+
+function J1Production:UnitCreated(unit, unitDefId, teamId, builderId)
+	if not unit then return end
+	if unit:Team() ~= self.ai.id then return end
+
+	-- Track which factory is building which unit
+	if builderId and self.factories[builderId] then
+		self.unitToFactory[unit:ID()] = builderId
+	end
+end
 
 function J1Production:UnitBuilt(unit, unitDefId, teamId)
 	if not unit then return end
@@ -227,6 +238,13 @@ function J1Production:UnitBuilt(unit, unitDefId, teamId)
 	if def.isFactory then
 		self:AnalyzeFactory(uid, defId)
 	end
+
+	-- Clear pending flag for the specific factory that built this unit
+	local builderId = self.unitToFactory[uid]
+	if builderId and self.factories[builderId] then
+		self.factories[builderId].pending = false
+	end
+	self.unitToFactory[uid] = nil
 
 	-- Decrement pending build counts
 	if defId == self.scoutDefId then
@@ -244,4 +262,6 @@ function J1Production:UnitDead(unit)
 		self.factories[uid] = nil
 		self.ai:Log("j1_factory_lost", { factory_id = uid })
 	end
+	-- Clean up unit-to-factory mapping
+	self.unitToFactory[uid] = nil
 end
