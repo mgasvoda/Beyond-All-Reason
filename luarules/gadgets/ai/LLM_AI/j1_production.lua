@@ -1,6 +1,6 @@
 -- J1 Production — Factory Build Queue
--- Manages factory build queues. Polls J2/J4 for current needs each factory idle cycle.
--- Discovers separate scout and combat unit types from factory build options.
+-- Manages factory build queues. Polls J2/J3/J4 for current needs each factory idle cycle.
+-- Discovers combat unit archetypes from factory build options (raider, riot, skirm, etc.).
 -- Uses per-factory pending tracking to avoid queue stacking (STGO is async, factory
 -- orders always append, so we must track our own state).
 
@@ -8,6 +8,20 @@ J1Production = class(Module)
 
 local spGetGameFrame = Spring.GetGameFrame
 local spGetUnitDefID = Spring.GetUnitDefID
+
+-- Archetype categories that count as combat (used in BuildUnit resolution)
+local COMBAT_ARCHETYPES = {
+	raider = true, riot = true, skirm = true, assault = true, aa = true,
+}
+
+-- When the requested archetype isn't available, try the fallback
+local ARCHETYPE_FALLBACK = {
+	assault = "riot",     -- both tanky brawlers
+	riot    = "raider",   -- edge case
+	skirm   = "riot",     -- next-best general purpose
+	raider  = "riot",     -- edge case, should always exist
+	aa      = "skirm",    -- long range is next-best vs air
+}
 
 function J1Production:Name()
 	return "J1Production"
@@ -18,7 +32,7 @@ function J1Production:internalName()
 end
 
 function J1Production:Init()
-	self.factories = {}       -- {[factoryId] = {defId, scoutDefId, combatDefId, constructorDefId, pending}}
+	self.factories = {}       -- {[factoryId] = {defId, scoutDefId, combatDefId, combatUnits, constructorDefId, pending}}
 	self.totalProduced = 0
 	self.scoutDefId = nil     -- best scout unit discovered (shared across factories)
 	self.combatDefId = nil    -- best combat unit discovered
@@ -59,12 +73,12 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 
 	local bestScoutDefId = nil
 	local bestScoutCost = math.huge
-	local bestCombatDefId = nil
-	local bestCombatDist = math.huge  -- distance from ideal cost (70M)
 	local bestConDefId = nil
 	local bestConCost = math.huge
 
-	local IDEAL_COMBAT_COST = 70  -- prefer mid-cost units for throughput
+	-- Combat units by archetype: {[archetype] = defId}, keep cheapest per archetype
+	local combatUnits = {}
+	local combatUnitCosts = {}  -- track cost to pick cheapest
 
 	for _, optDefId in ipairs(buildOptions) do
 		local def = UnitDefs[optDefId]
@@ -75,14 +89,15 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 				bestScoutDefId = optDefId
 			end
 
-			-- Combat candidate: armed mobile unit closest to ideal cost
-			-- Prefer units that balance throughput and combat power
-			if def.weapons and #def.weapons > 0
-				and def.metalCost and def.metalCost >= 40 and def.metalCost <= 200 then
-				local dist = math.abs(def.metalCost - IDEAL_COMBAT_COST)
-				if dist < bestCombatDist then
-					bestCombatDist = dist
-					bestCombatDefId = optDefId
+			-- Combat candidate: classify by archetype using J2
+			if def.weapons and #def.weapons > 0 and def.metalCost then
+				local archetype = self.ai.j2 and self.ai.j2:ClassifyUnit(optDefId)
+				if archetype and COMBAT_ARCHETYPES[archetype] then
+					local existingCost = combatUnitCosts[archetype]
+					if not existingCost or def.metalCost < existingCost then
+						combatUnits[archetype] = optDefId
+						combatUnitCosts[archetype] = def.metalCost
+					end
 				end
 			end
 
@@ -95,10 +110,14 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 		end
 	end
 
+	-- Default combat unit is the raider (cheap, fast, good for map control)
+	local defaultCombatDefId = combatUnits.raider
+
 	self.factories[factoryId] = {
 		defId = factoryDefId,
 		scoutDefId = bestScoutDefId,
-		combatDefId = bestCombatDefId,
+		combatDefId = defaultCombatDefId,
+		combatUnits = combatUnits,  -- {[archetype] = defId}
 		constructorDefId = bestConDefId,
 		pending = false,  -- true when we've sent a build order, cleared on UnitBuilt
 	}
@@ -107,23 +126,27 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 	if bestScoutDefId and not self.scoutDefId then
 		self.scoutDefId = bestScoutDefId
 	end
-	if bestCombatDefId and not self.combatDefId then
-		self.combatDefId = bestCombatDefId
+	if defaultCombatDefId and not self.combatDefId then
+		self.combatDefId = defaultCombatDefId
 	end
 	if bestConDefId and not self.constructorDefId then
 		self.constructorDefId = bestConDefId
 	end
 
+	-- Build log data for all discovered archetypes
+	local combatLog = {}
+	for arch, defId in pairs(combatUnits) do
+		combatLog[arch] = UnitDefs[defId] and UnitDefs[defId].name or "unknown"
+	end
 	local scoutName = bestScoutDefId and UnitDefs[bestScoutDefId].name or "none"
-	local combatName = bestCombatDefId and UnitDefs[bestCombatDefId].name or "none"
-	local combatCost = bestCombatDefId and UnitDefs[bestCombatDefId].metalCost or 0
+	local defaultName = defaultCombatDefId and UnitDefs[defaultCombatDefId].name or "none"
 	local conName = bestConDefId and UnitDefs[bestConDefId].name or "none"
 
 	self.ai:Log("j1_factory_analyzed", {
 		factory_id = factoryId,
 		scout_unit = scoutName,
-		combat_unit = combatName,
-		combat_cost = combatCost,
+		combat_units = combatLog,
+		default_combat = defaultName,
 		constructor_unit = conName,
 	})
 end
@@ -133,10 +156,10 @@ end
 ------------------------------------------------------------------------
 
 function J1Production:GetBestProductionNeed()
-	-- Poll modules for current production needs (scouts, constructors)
+	-- Poll modules for current production needs (scouts, constructors, combat archetypes)
 	local bestNeed = nil
 
-	-- Poll J2 (intelligence) for scout needs
+	-- Poll J2 (intelligence) for scout needs (priority 8)
 	if self.ai.j2 then
 		local need = self.ai.j2:GetProductionNeed()
 		if need and (not bestNeed or need.priority > bestNeed.priority) then
@@ -144,7 +167,7 @@ function J1Production:GetBestProductionNeed()
 		end
 	end
 
-	-- Poll J4 (logistics) for constructor needs
+	-- Poll J4 (logistics) for constructor needs (priority 7)
 	if self.ai.j4 then
 		local need = self.ai.j4:GetProductionNeed()
 		if need and (not bestNeed or need.priority > bestNeed.priority) then
@@ -152,7 +175,29 @@ function J1Production:GetBestProductionNeed()
 		end
 	end
 
+	-- Poll J3 (operations) for counter-based combat needs (priority 5-6)
+	if self.ai.j3 then
+		local need = self.ai.j3:GetProductionNeed()
+		if need and (not bestNeed or need.priority > bestNeed.priority) then
+			bestNeed = need
+		end
+	end
+
 	return bestNeed
+end
+
+function J1Production:ResolveCombatDefId(factoryData, archetype)
+	-- Try the exact archetype first
+	if factoryData.combatUnits and factoryData.combatUnits[archetype] then
+		return factoryData.combatUnits[archetype]
+	end
+	-- Try the fallback archetype
+	local fallback = ARCHETYPE_FALLBACK[archetype]
+	if fallback and factoryData.combatUnits and factoryData.combatUnits[fallback] then
+		return factoryData.combatUnits[fallback]
+	end
+	-- Final fallback: default combat unit (raider)
+	return factoryData.combatDefId
 end
 
 function J1Production:BuildUnit(factoryId, factoryData, category)
@@ -162,7 +207,11 @@ function J1Production:BuildUnit(factoryId, factoryData, category)
 		unitDefId = factoryData.scoutDefId or factoryData.combatDefId
 	elseif category == "constructor" then
 		unitDefId = factoryData.constructorDefId
+	elseif COMBAT_ARCHETYPES[category] then
+		-- Archetype-specific combat unit (raider, riot, skirm, assault, aa)
+		unitDefId = self:ResolveCombatDefId(factoryData, category)
 	else
+		-- Generic "combat" fallback: build default (raider)
 		unitDefId = factoryData.combatDefId or factoryData.scoutDefId
 	end
 

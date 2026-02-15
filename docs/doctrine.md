@@ -2,7 +2,7 @@
 
 This document describes what the bot actually does today. It serves as a living reference for iterating on design: compare intended behavior against observed behavior in headless runs, identify gaps, and plan changes.
 
-Last verified against code on branch `claudewitz` (2026-02-14).
+Last verified against code on branch `claudewitz` (2026-02-15, counter system).
 
 ## Architecture
 
@@ -49,15 +49,25 @@ init -> mex -> energy -> factory -> expand
 
 ## Constructor Management (J4 Logistics)
 
-J4 manages constructors produced by the factory. Constructors are requested via the polling triage system and assigned tasks automatically.
+J4 manages constructors produced by the factory. Constructors are requested via the polling triage system and assigned role-based tasks automatically.
 
 **Constructor requests via triage**: J4 exposes `GetProductionNeed()` which J1 polls each factory idle cycle. Returns `{category="constructor", priority=7}` when more constructors are needed. The first constructor is requested proactively once the factory is operational. Subsequent constructors scale with metal income (~1 per 5 metal/s, max 3). J1's `pendingBuilds` counter prevents duplicate requests while a constructor is in production.
 
-**Task assignment** (checked every 15 frames for idle constructors):
-1. **Always eco first**: Expand economy — build mexes (front-biased) or energy (if stalling or floating metal). This is always the primary task.
-2. **Nano turret on float**: If floating resources (metal storage >80% full) and no nano turret currently ordered, temporarily deviate to build a construction turret near the factory.
+**Constructor roles**: The first constructor completed is assigned the `base_support` role; all subsequent constructors are assigned `expand`. Roles determine task priority:
 
-**Nano turret support**: On first constructor completion, J4 discovers the nano turret def from the constructor's build options (static builder: `isBuilder and speed==0 and not isFactory`). When a constructor is idle and floating resources, it attempts to build a nano turret within 400 elmos of the factory using 12 offset positions. The turret boosts factory throughput passively.
+**Base support** (first constructor — stays near base):
+1. **Nano turret when floating**: Build nano only when metal storage >50%, energy storage >30%, energy income >1.3x expense, and metal income supports the nano count. This prevents the energy deficits that nanos cause via factory assist drain.
+2. **Energy (default)**: If not floating enough for nanos, build energy infrastructure. This is the base support constructor's primary job.
+
+**Expand** (subsequent constructors — goes outward):
+1. **Build mexes**: Front-biased selection pushes toward map center.
+2. **Fix energy stall**: If energy income < 1.1x expense, build energy.
+3. **Nano turret on float**: Same floating thresholds as base support.
+4. **Energy on metal float**: If metal storage >70%, build energy to absorb excess.
+
+**Nano turret support**: On first constructor completion, J4 discovers the nano turret def from the constructor's build options (static builder: `isBuilder and speed==0 and not isFactory`). When a constructor is idle and floating resources, it attempts to build a nano turret within 400 elmos of the factory using 12 offset positions. Completed nano turrets are auto-guarded to the nearest factory so they actively assist production.
+
+**Energy placement**: Energy buildings are anchored near the factory/base position rather than the builder's current location, preventing scattered energy placement when expand constructors build energy far from base.
 
 **Constructor lifecycle**: Detected via the `constructors` registry category on UnitBuilt. Dead constructors are pruned from tracking. If a constructor dies while building a nano turret, the `nanoTurretOrdered` flag resets so the next idle constructor can retry.
 
@@ -80,7 +90,21 @@ J4 manages constructors produced by the factory. Constructors are requested via 
 - Re-issues move orders to idle scouts each update tick.
 - Prunes dead scouts; J1 polls for replacements on next factory idle.
 
-**Enemy tracking**: Every unit that enters LOS (excluding own team and critters) is recorded with position, name, building flag, metal cost, armed flag, and timestamp. Stale sightings (>2 minutes old) are pruned. Building sightings trigger enemy base re-estimation.
+**Enemy tracking**: Every unit that enters LOS (excluding own team and critters) is recorded with position, name, building flag, metal cost, armed flag, archetype, and timestamp. Stale sightings (>2 minutes old) are pruned. Building sightings trigger enemy base re-estimation.
+
+**Archetype classification**: J2 classifies every enemy unit into an archetype using a heuristic function (`ClassifyUnit(defId)`). Results are cached per defId. Classification rules (first match wins):
+1. Commanders → excluded (not counted in composition)
+2. `canFly` → **air** (bombers, fighters, gunships)
+3. `customParams.unitgroup == "aa"` or all non-bogus weapons target only VTOL → **aa**
+4. speed > 100, cost < 40 → **scout**
+5. Max ground weapon range > 400 → **skirm**
+6. speed > 70, cost < 100 → **raider**
+7. cost > 200 → **assault**
+8. Fallback → **riot**
+
+Buildings and unarmed units return nil (not tracked in composition).
+
+**Enemy composition**: Aggregated across all tracked enemies (total, not per-location). Structure: `{[archetype] = {count, metal}}`. Updated on every LOS event, death, stale prune, and periodic correction rebuild. Exposed via `GetEnemyComposition()` for J3's counter logic and J1's factory analysis.
 
 **Threat grid**: The map is divided into 1024-elmo cells. Only **armed** enemy units (those with weapons — combat units, static defenses) contribute their metal cost to the grid. Unarmed buildings (mexes, energy, factories) are tracked for position intel but don't inflate threat values. The grid updates incrementally on each LOS event and runs a full correction rebuild every 10 seconds.
 
@@ -93,28 +117,34 @@ J4 manages constructors produced by the factory. Constructors are requested via 
 - Mobile enemy positions go stale after leaving LOS (2-min prune handles eventual cleanup).
 - Grid boundaries can split a single engagement (3x3 area check mitigates this).
 - Single target selection — picks one nearest frontline cell, not multi-front coordination.
+- Archetype heuristics may misclassify unusual units (e.g., T2 units with atypical stat profiles).
 
 ## Factory Production (J1 Production)
 
 **Factory analysis**: When a factory completes, J1 scans its build options and identifies:
 - **Scout**: cheapest mobile unit with speed > 2.0
-- **Combat**: armed mobile unit closest to 70 metal ideal cost (range 40-200M)
+- **Combat by archetype**: all armed mobile units classified by J2's archetype heuristic (raider, riot, skirm, assault, aa), keeping the cheapest per archetype
 - **Constructor**: cheapest mobile builder with no weapons
+- **Default combat**: the raider archetype (e.g., armpw for ARM, corak for COR)
 
 **Polling-based triage**: Instead of a request queue, J1 polls each module every factory idle cycle:
 1. Calls `J2:GetProductionNeed()` — returns scout need (priority 8) if scout count + pending < 2
 2. Calls `J4:GetProductionNeed()` — returns constructor need (priority 7) if constructor count + pending < target
-3. Builds the highest-priority response; defaults to combat if no module has a need
+3. Calls `J3:GetProductionNeed()` — returns counter-based combat archetype (priority 5-6)
+4. Builds the highest-priority response; defaults to raider if no module has a need
 
-**Pending build tracking**: J1 maintains `pendingBuilds` counters for scout and constructor categories. Incremented when a build order is issued, decremented when the matching unit completes. This prevents over-production during the build cycle (the module sees `count + pending` and suppresses duplicate requests).
+**Archetype resolution**: When J3 requests a specific archetype (e.g., "riot"), J1 looks up the factory's `combatUnits` table. If the requested archetype isn't available, it falls through a fallback chain: assault→riot, skirm→riot, raider→riot, aa→skirm. Final fallback is always the default combat unit (raider).
 
-**Typical early build order**: scout, scout, constructor, combat, combat, combat...
+**Per-factory pending tracking**: Each factory has a `pending` flag set to `true` when a build order is issued. J1 tracks `unitToFactory` mappings (set in `UnitCreated`) so that when a unit completes (`UnitBuilt`), the correct factory's pending flag is cleared. This replaces the old approach of polling `Spring.GetUnitCommands` + cooldown timers, avoiding queue stacking since STGO build orders always append.
+
+**Pending build counts**: J1 also maintains `pendingBuilds` counters for scout and constructor categories. Incremented when a build order is issued, decremented when the matching unit completes. This prevents over-production during the build cycle (the module sees `count + pending` and suppresses duplicate requests).
+
+**Typical build order**: scout, scout, constructor, then counter-based combat (varies by enemy composition). Default is raider when no enemy intel available.
 
 ### Known limitations
-- Only one unit type per category per factory — no composition variety within combat units.
-- The 200-metal cap on combat units is hardcoded and arbitrary.
+- Only one unit per archetype per factory — no diversity within an archetype.
 - No factory repeat mode — issues one build at a time, checking every 0.5s.
-- No adaptation to what the enemy is building (no counter-composition).
+- Counter logic reacts to current enemy composition, no predictive planning.
 
 ## Combat Operations (J3 Operations)
 
@@ -138,7 +168,21 @@ DEFENDING <-> ATTACKING
 
 **Order refresh**: Orders are re-issued every 3 seconds (`ORDER_INTERVAL = 90 frames`) to keep the army cohesive and to give newly joined units their marching orders.
 
-**No combat request spam**: J3 does not request combat units from J1. J1 defaults to building combat units when no module has a need, so combat production flows automatically.
+**Counter-based production**: J3 exposes `GetProductionNeed()` with two-tier logic:
+
+1. **AA mixing (priority 6)**: When enemy air units are detected (composition has `air` archetype), J3 counts own AA units in the army and targets a ratio of 1 AA per 4 army units. If below target, requests `{category="aa", priority=6}`.
+2. **Ground counter (priority 5)**: When AA is sufficient or no air threat, J3 finds the dominant enemy ground archetype (by total metal, ignoring scouts and air) and looks up the counter:
+
+| Enemy archetype | Counter |
+|----------------|---------|
+| raider | riot |
+| riot | skirm |
+| skirm | raider |
+| assault | skirm |
+| aa | riot |
+| air | aa |
+
+Requires >200M total enemy ground combat metal before activating (prevents overreacting to a single scouted unit). When no recommendation is available, J1 defaults to raider production.
 
 ### Known limitations
 - Single monolithic army — no flanking, raiding, or map control.
@@ -148,6 +192,7 @@ DEFENDING <-> ATTACKING
 - No active defense — if the enemy attacks the bot's base, combat units only respond if they happen to be defending nearby.
 - Overmatch comparison uses raw metal value, which can be misleading (cheap fast units may beat expensive slow ones).
 - Enemy commander inflates threat significantly (~1250M) making overmatch hard to achieve with cheap units.
+- Counter logic only considers the single dominant enemy archetype, not weighted distribution.
 
 ## Logging & Observability
 
@@ -159,14 +204,15 @@ All decisions are logged as JSON events to the Spring console with the `[LLMAI]`
 - `j4_build_mex`, `j4_build_energy`, `j4_build_factory` — build orders issued (includes `builder_id`)
 - `j4_no_mex_spot`, `j4_no_energy_spot`, `j4_no_factory_spot` — build failures (important)
 - `j4_constructor_ready` — constructor completed and tracked
-- `j4_constructor_task` — constructor assigned a task (build_mex, build_energy, build_nano)
+- `j4_constructor_task` — constructor assigned a task (build_mex, build_energy, build_nano) with `role` (base_support or expand)
 - `j4_constructor_lost` — constructor died
 - `j4_nano_discovered` — nano turret def found from constructor build options
 - `j4_build_nano` — nano turret build order issued
 - `j4_nano_complete` — nano turret completed
-- `j1_factory_analyzed` — scout/combat/constructor unit selection
-- `j1_factory_build` — factory build order with category (scout/combat/constructor)
+- `j1_factory_analyzed` — combat units by archetype (raider, riot, skirm, assault, aa), scout, constructor
+- `j1_factory_build` — factory build order with category (scout/constructor/raider/riot/skirm/assault/aa/combat)
 - `j2_enemy_estimated` — initial enemy base guess
+- `j3_counter_recommendation` — counter decision with tier (aa_mixing or ground_counter), dominant enemy archetype, recommended counter, metal values
 - `j3_state_change` — ATTACKING/DEFENDING transitions with army size, metal, and threat
 - `j3_orders_issued` — periodic order refresh with state, unit count, army metal, and target threat
 - `j3_patience_expired` — patience timer forced an attack despite no overmatch
@@ -178,7 +224,7 @@ Logged every 300 frames (10 seconds) alongside `state_snapshot`:
 
 - `state_snapshot` — full resource and unit dump
 - `perf_snapshot` — module performance counters:
-  - **J2**: `enemy_units_tracked`, `enemy_armed_tracked`, `enemy_metal_tracked`, `scout_count`, `scouts_lost_total`, `total_enemy_kills`, `total_enemy_metal_killed`, `total_enemy_buildings_killed`, `enemy_com_killed`
+  - **J2**: `enemy_units_tracked`, `enemy_armed_tracked`, `enemy_metal_tracked`, `enemy_composition` (archetype→{count,metal}), `scout_count`, `scouts_lost_total`, `total_enemy_kills`, `total_enemy_metal_killed`, `total_enemy_buildings_killed`, `enemy_com_killed`
   - **J3**: `army_size`, `army_metal`, `state`, `total_metal_lost`, `total_units_lost`, `attacking_frames`, `defending_frames`
   - **J4**: `metal_income`, `energy_income`, `mex_count`, `energy_count`, `constructor_count`, `nano_turret_count`, `overflow_frames`, `metal_stall_frames`, `energy_stall_frames`, `idle_builder_frames`
 
@@ -228,27 +274,31 @@ J4: Commander detected -> discover build options
 J4: Build 3 mexes -> build solar -> build kbot lab
   |                                       |
   v                                       v
-J4: Expand loop (front-biased)     J1: Analyze factory (scout/combat/constructor)
+J4: Expand loop (front-biased)     J1: Analyze factory (all archetypes)
   (more mexes/energy)                     |
-  |                                 J1: Poll J2/J4 for needs each idle cycle
+  |                                 J1: Poll J2/J3/J4 for needs each idle cycle
   |                                       |
-  |                                 +-----+-----+-----+
-  |                                 |           |     |
-  v                                 v           v     v
-J4: GetProductionNeed()        J2: Claim    J3: Claim   J4: Track
-  -> constructor needs         scouts       combat      constructors
-  (priority 7)                   |           |            |
-                                 v           v            v
-                            J2: Scout    J3: Single   J4: Assign tasks
-                            waypoints    army pool    (eco first, nano
-                               |           |          on float)
+  |                                 +-----+-----+-----+-----+
+  |                                 |           |     |     |
+  v                                 v           v     v     v
+J4: GetProductionNeed()        J2: Claim    J3: Claim  J4: Track   J3: Counter
+  -> constructor needs         scouts       combat     constructors  logic
+  (priority 7)                   |           |            |          |
+                                 v           v            v          v
+                            J2: Scout    J3: Single   J4: Roles   J3: GetProductionNeed()
+                            waypoints    army pool    (support/     -> AA mixing (pri 6)
+                               |           |          expand)       -> Ground counter (pri 5)
                                v           v
                           J2: Track    J3: Overmatch check
                           enemies        -> ATTACKING if metal advantage
                             |            -> DEFENDING at midpoint if not
                             v            -> Patience: attack after 2 min
-                       J2: Feed
-                       targets to J3
+                       J2: Classify +
+                       composition
+                            |
+                            v
+                       J2: Feed targets
+                       and composition to J3
 ```
 
 ## Unit Registry Categories

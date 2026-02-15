@@ -32,7 +32,7 @@ end
 
 function J2Intelligence:Init()
 	self.estimatedEnemyBase = nil  -- {x, y, z} set after game start
-	self.enemyPositions = {}       -- {[unitId] = {x, z, name, lastSeen, isBuilding, metalCost, defId, cellIdx}}
+	self.enemyPositions = {}       -- {[unitId] = {x, z, name, lastSeen, isBuilding, metalCost, defId, cellIdx, archetype}}
 	self.scoutIds = {}             -- {[unitId] = true}
 	self.scoutCount = 0
 	self.maxScouts = 2
@@ -46,6 +46,12 @@ function J2Intelligence:Init()
 	self.threatGrid = {}           -- sparse: {[cellIdx] = totalMetalCost}
 	self.lastGridRebuild = 0
 
+	-- Archetype classification cache: {[defId] = archetype_string or false}
+	self.archetypeCache = {}
+
+	-- Enemy composition by archetype: {[archetype] = {count, metal}}
+	self.enemyComposition = {}
+
 	-- Performance counters (cumulative)
 	self.totalEnemyKills = 0
 	self.totalEnemyMetalKilled = 0
@@ -57,6 +63,158 @@ function J2Intelligence:Init()
 		grid_cells_x = self.gridCellsX,
 		grid_cells_z = self.gridCellsZ,
 	})
+end
+
+------------------------------------------------------------------------
+-- Archetype Classification
+------------------------------------------------------------------------
+
+-- Classify a unit defId into an archetype string.
+-- Returns: "air", "aa", "scout", "skirm", "raider", "assault", "riot", or nil (non-combat)
+function J2Intelligence:ClassifyUnit(defId)
+	if not defId then return nil end
+
+	-- Check cache first
+	local cached = self.archetypeCache[defId]
+	if cached ~= nil then
+		return cached or nil  -- false in cache means non-combat
+	end
+
+	local def = UnitDefs[defId]
+	if not def then
+		self.archetypeCache[defId] = false
+		return nil
+	end
+
+	-- Skip buildings, unarmed units, and commanders
+	if not def.speed or def.speed == 0 then
+		self.archetypeCache[defId] = false
+		return nil
+	end
+	if not def.weapons or #def.weapons == 0 then
+		self.archetypeCache[defId] = false
+		return nil
+	end
+	if COMMANDER_NAMES[def.name] then
+		self.archetypeCache[defId] = false
+		return nil
+	end
+
+	-- 1. Air units (bombers, fighters, gunships)
+	if def.canFly then
+		self.archetypeCache[defId] = "air"
+		return "air"
+	end
+
+	-- 2. AA: check unitgroup tag (fast path), then weapon analysis
+	if def.customParams and def.customParams.unitgroup == "aa" then
+		self.archetypeCache[defId] = "aa"
+		return "aa"
+	end
+
+	-- Analyze weapons: check for AA-only and find max ground weapon range
+	local allAA = true
+	local hasRealWeapon = false
+	local maxGroundRange = 0
+	for i = 1, #def.weapons do
+		local weapon = def.weapons[i]
+		local wDefId = weapon.weaponDef
+		local wDef = wDefId and WeaponDefs[wDefId]
+		if wDef and not (wDef.customParams and wDef.customParams.bogus) then
+			hasRealWeapon = true
+			-- Determine if this weapon can target ground units
+			local canTargetGround = true
+			if weapon.onlyTargets then
+				canTargetGround = false
+				for category, _ in pairs(weapon.onlyTargets) do
+					if category ~= "vtol" then
+						canTargetGround = true
+						break
+					end
+				end
+			end
+			if canTargetGround then
+				allAA = false
+				if wDef.range and wDef.range > maxGroundRange then
+					maxGroundRange = wDef.range
+				end
+			end
+		end
+	end
+
+	if hasRealWeapon and allAA then
+		self.archetypeCache[defId] = "aa"
+		return "aa"
+	end
+
+	-- 3. Scout: very fast, very cheap
+	if def.speed > 100 and def.metalCost < 40 then
+		self.archetypeCache[defId] = "scout"
+		return "scout"
+	end
+
+	-- 4. Skirm: long ground weapon range
+	if maxGroundRange > 400 then
+		self.archetypeCache[defId] = "skirm"
+		return "skirm"
+	end
+
+	-- 5. Raider: fast and cheap
+	if def.speed > 70 and def.metalCost < 100 then
+		self.archetypeCache[defId] = "raider"
+		return "raider"
+	end
+
+	-- 6. Assault: expensive
+	if def.metalCost > 200 then
+		self.archetypeCache[defId] = "assault"
+		return "assault"
+	end
+
+	-- 7. Riot: fallback for remaining armed ground units
+	self.archetypeCache[defId] = "riot"
+	return "riot"
+end
+
+------------------------------------------------------------------------
+-- Enemy Composition Tracking
+------------------------------------------------------------------------
+
+function J2Intelligence:AddToComposition(archetype, metalCost)
+	if not archetype then return end
+	local entry = self.enemyComposition[archetype]
+	if not entry then
+		entry = { count = 0, metal = 0 }
+		self.enemyComposition[archetype] = entry
+	end
+	entry.count = entry.count + 1
+	entry.metal = entry.metal + (metalCost or 0)
+end
+
+function J2Intelligence:RemoveFromComposition(archetype, metalCost)
+	if not archetype then return end
+	local entry = self.enemyComposition[archetype]
+	if not entry then return end
+	entry.count = entry.count - 1
+	entry.metal = entry.metal - (metalCost or 0)
+	if entry.count <= 0 then
+		self.enemyComposition[archetype] = nil
+	end
+end
+
+function J2Intelligence:RebuildComposition()
+	for k in pairs(self.enemyComposition) do
+		self.enemyComposition[k] = nil
+	end
+	for uid, data in pairs(self.enemyPositions) do
+		if data.archetype then
+			self:AddToComposition(data.archetype, data.metalCost)
+		end
+	end
+end
+
+function J2Intelligence:GetEnemyComposition()
+	return self.enemyComposition
 end
 
 ------------------------------------------------------------------------
@@ -368,13 +526,15 @@ function J2Intelligence:Update()
 	for uid, data in pairs(self.enemyPositions) do
 		if frame - data.lastSeen > STALE_THRESHOLD then
 			self:RemoveFromGrid(data)
+			self:RemoveFromComposition(data.archetype, data.metalCost)
 			self.enemyPositions[uid] = nil
 		end
 	end
 
-	-- Periodic full grid rebuild as correction sweep
+	-- Periodic full grid + composition rebuild as correction sweep
 	if frame - self.lastGridRebuild >= GRID_REBUILD_INTERVAL then
 		self:RebuildThreatGrid()
+		self:RebuildComposition()
 	end
 end
 
@@ -394,10 +554,14 @@ function J2Intelligence:UnitEnteredLos(unitID, unitTeam, allyTeam, unitDefID)
 	local isArmed = def and def.weapons and #def.weapons > 0
 	local newCellIdx = self:PosToCell(x, z)
 
-	-- Remove old cell contribution if unit was previously tracked
+	-- Classify archetype for composition tracking
+	local archetype = self:ClassifyUnit(unitDefID)
+
+	-- Remove old cell and composition contribution if unit was previously tracked
 	local old = self.enemyPositions[unitID]
 	if old then
 		self:RemoveFromGrid(old)
+		self:RemoveFromComposition(old.archetype, old.metalCost)
 	end
 
 	self.enemyPositions[unitID] = {
@@ -410,7 +574,11 @@ function J2Intelligence:UnitEnteredLos(unitID, unitTeam, allyTeam, unitDefID)
 		metalCost = metalCost,
 		defId = unitDefID,
 		cellIdx = newCellIdx,
+		archetype = archetype,
 	}
+
+	-- Update composition
+	self:AddToComposition(archetype, metalCost)
 
 	-- Only count armed units (combat + static defenses) in threat grid
 	if isArmed then
@@ -459,10 +627,11 @@ function J2Intelligence:UnitDead(unit)
 		self.ai:Log("j2_scout_lost", { unit_id = uid, scout_count = self.scoutCount })
 	end
 
-	-- Handle enemy deaths: remove from tracking, update threat grid, track kills
+	-- Handle enemy deaths: remove from tracking, update threat grid + composition, track kills
 	local enemy = self.enemyPositions[uid]
 	if enemy then
 		self:RemoveFromGrid(enemy)
+		self:RemoveFromComposition(enemy.archetype, enemy.metalCost)
 		self.enemyPositions[uid] = nil
 
 		-- Track kill statistics
@@ -494,11 +663,18 @@ function J2Intelligence:GetPerformanceMetrics()
 		if data.isBuilding then enemyBuildingsTracked = enemyBuildingsTracked + 1 end
 		enemyMetalTracked = enemyMetalTracked + (data.metalCost or 0)
 	end
+	-- Serialize enemy composition for logging
+	local compSummary = {}
+	for arch, data in pairs(self.enemyComposition) do
+		compSummary[arch] = { count = data.count, metal = math.floor(data.metal) }
+	end
+
 	return {
 		enemy_units_tracked = enemyTracked,
 		enemy_armed_tracked = enemyArmedTracked,
 		enemy_buildings_tracked = enemyBuildingsTracked,
 		enemy_metal_tracked = enemyMetalTracked,
+		enemy_composition = compSummary,
 		scout_count = self.scoutCount,
 		scouts_lost_total = self.scoutsLostTotal,
 		total_enemy_kills = self.totalEnemyKills,

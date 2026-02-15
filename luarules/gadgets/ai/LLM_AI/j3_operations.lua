@@ -94,6 +94,105 @@ function J3Operations:GetArmyMetalValue()
 end
 
 ------------------------------------------------------------------------
+-- Production Triage API (counter-based combat production)
+------------------------------------------------------------------------
+
+-- What to build to counter each enemy archetype
+local COUNTER_TABLE = {
+	raider  = "riot",     -- AoE/brawlers stop swarms
+	riot    = "skirm",    -- outrange and kite
+	skirm   = "raider",   -- close distance, flank
+	assault = "skirm",    -- outrange
+	aa      = "riot",     -- ground DPS beats AA
+	air     = "aa",       -- AA counters air
+	-- scout = nil (don't counter scouts specifically)
+}
+
+local AA_RATIO = 4  -- target 1 AA per 4 army units when enemy has air
+
+function J3Operations:CountOwnAA()
+	if not self.ai.j2 then return 0 end
+	local count = 0
+	for uid, _ in pairs(self.army) do
+		local defId = spGetUnitDefID(uid)
+		if defId and self.ai.j2:ClassifyUnit(defId) == "aa" then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+function J3Operations:DetermineCounter()
+	if not self.ai.j2 then return nil end
+	local comp = self.ai.j2:GetEnemyComposition()
+	if not comp then return nil end
+
+	-- Find dominant ground enemy archetype by metal value (ignore scouts and air)
+	local dominantArch = nil
+	local dominantMetal = 0
+	local totalGroundMetal = 0
+	for arch, data in pairs(comp) do
+		if arch ~= "scout" and arch ~= "air" then
+			totalGroundMetal = totalGroundMetal + data.metal
+			if data.metal > dominantMetal then
+				dominantMetal = data.metal
+				dominantArch = arch
+			end
+		end
+	end
+
+	-- Need enough intel before reacting (200 metal = ~3-4 units)
+	if totalGroundMetal < 200 then return nil end
+
+	local counter = dominantArch and COUNTER_TABLE[dominantArch]
+	if counter then
+		return counter, dominantArch, dominantMetal, totalGroundMetal
+	end
+	return nil
+end
+
+function J3Operations:GetProductionNeed()
+	if not self.ai.j2 then return nil end
+	local comp = self.ai.j2:GetEnemyComposition()
+	if not comp then return nil end
+
+	-- Tier 1: AA mixing when enemy has air (priority 6)
+	local airData = comp.air
+	if airData and airData.metal > 0 then
+		local ownAA = self:CountOwnAA()
+		local targetAA = math.ceil(self.armyCount / AA_RATIO)
+		if targetAA < 1 then targetAA = 1 end
+
+		if ownAA < targetAA then
+			self.ai:Log("j3_counter_recommendation", {
+				tier = "aa_mixing",
+				recommended_counter = "aa",
+				enemy_air_metal = math.floor(airData.metal),
+				own_aa_count = ownAA,
+				target_aa_count = targetAA,
+				army_size = self.armyCount,
+			})
+			return { category = "aa", priority = 6 }
+		end
+	end
+
+	-- Tier 2: Ground counter (priority 5)
+	local counter, dominantArch, dominantMetal, totalGroundMetal = self:DetermineCounter()
+	if counter then
+		self.ai:Log("j3_counter_recommendation", {
+			tier = "ground_counter",
+			dominant_enemy_archetype = dominantArch,
+			dominant_enemy_metal = math.floor(dominantMetal),
+			recommended_counter = counter,
+			total_enemy_combat_metal = math.floor(totalGroundMetal),
+		})
+		return { category = counter, priority = 5 }
+	end
+
+	return nil
+end
+
+------------------------------------------------------------------------
 -- Positioning
 ------------------------------------------------------------------------
 
