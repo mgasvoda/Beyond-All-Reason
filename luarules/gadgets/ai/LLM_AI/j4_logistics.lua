@@ -1,5 +1,7 @@
--- J4 Logistics — Economy Expansion
--- Manages commander as primary builder: mexes → energy → factory → expand loop.
+-- J4 Logistics — Economy Expansion & Constructor Management
+-- Manages commander as primary builder: mexes -> energy -> factory -> expand loop.
+-- Manages constructors: first assists factory, rest expand economy.
+-- Commander pushes toward map center for metal command after opening.
 
 J4Logistics = class(Module)
 
@@ -39,8 +41,45 @@ function J4Logistics:Init()
 	self.mexCount = 0
 	self.energyCount = 0
 	self.factoryBuilt = false
+	self.initialMexTarget = 3
+
+	-- Constructor management
+	self.constructors = {}         -- {[unitId] = {defId, task, targetId}}
+	self.constructorCount = 0
+
+	-- Nano turret management
+	self.nanoTurretDefId = nil     -- discovered from constructor build options
+	self.nanoTurretCount = 0       -- how many nano turrets we have
+	self.nanoTurretOrdered = false -- is one currently being built
+	self.factoryBuildPending = false -- is a new factory being built
+
+	-- Performance counters (cumulative frame counts)
+	self.overflowFrames = 0       -- metal > 80% storage
+	self.metalStallFrames = 0     -- metal income < metal expense
+	self.energyStallFrames = 0    -- energy income < energy expense * 1.1
+	self.idleBuilderFrames = 0    -- constructor idle with no commands (excludes commander)
 
 	self.ai:Log("j4_init", {})
+end
+
+------------------------------------------------------------------------
+-- Production Triage API
+------------------------------------------------------------------------
+
+function J4Logistics:GetProductionNeed()
+	if not self.factoryBuilt then return nil end
+	local pending = self.ai.j1 and self.ai.j1:GetPendingCount("constructor") or 0
+	local totalCons = self.constructorCount + pending
+	if totalCons == 0 then
+		return { category = "constructor", priority = 7 }
+	end
+	-- Income-scaled: ~1 per 4 metal/s, max 3
+	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+	local targetCons = math.min(3, math.max(1, math.floor((mInc or 0) / 4)))
+	if totalCons < targetCons then
+		return { category = "constructor", priority = 7 }
+	end
+	return nil
 end
 
 ------------------------------------------------------------------------
@@ -68,8 +107,11 @@ function J4Logistics:DiscoverBuildOptions(comDefId)
 				self.factoryName = def.name
 			end
 
-			-- Energy: produces energy, not a mex, not a factory
-			if def.energyMake and def.energyMake > 0
+			-- Energy: produces energy (via energyMake or negative energyUpkeep),
+			-- not a mex, not a factory, not mobile
+			local producesEnergy = (def.energyMake and def.energyMake > 0)
+				or (def.energyUpkeep and def.energyUpkeep < 0)
+			if producesEnergy
 				and not (def.extractsMetal and def.extractsMetal > 0)
 				and not def.isFactory
 				and not (def.speed and def.speed > 0) then
@@ -92,9 +134,10 @@ function J4Logistics:DiscoverBuildOptions(comDefId)
 end
 
 ------------------------------------------------------------------------
--- Building Logic (ported from Phase 0 ai.lua)
+-- Mex Spot Selection
 ------------------------------------------------------------------------
 
+-- Nearest mex spot (used during opening)
 function J4Logistics:FindNearestBuildableSpot(builderX, builderZ)
 	local spots = self.ai.map:GetMetalSpots()
 	if not self.mexDefId or not spots then return nil end
@@ -121,15 +164,74 @@ function J4Logistics:FindNearestBuildableSpot(builderX, builderZ)
 	return bestSpot
 end
 
-function J4Logistics:BuildMex()
-	if not self.commanderId or not self.mexDefId then return false end
+-- Front-biased mex spot (used during expand phase)
+-- Prefers spots toward map center for metal command
+function J4Logistics:FindBestBuildableSpot(builderX, builderZ)
+	local spots = self.ai.map:GetMetalSpots()
+	if not self.mexDefId or not spots then return nil end
 
-	local x, _, z = spGetUnitPosition(self.commanderId)
+	local mapCenterX = Game.mapSizeX * 0.5
+	local mapCenterZ = Game.mapSizeZ * 0.5
+	local frontBias = 0.3
+
+	-- Direction from builder to map center
+	local toCenterX = mapCenterX - builderX
+	local toCenterZ = mapCenterZ - builderZ
+	local toCenterLen = math.sqrt(toCenterX * toCenterX + toCenterZ * toCenterZ)
+	if toCenterLen > 0 then
+		toCenterX = toCenterX / toCenterLen
+		toCenterZ = toCenterZ / toCenterLen
+	end
+
+	local bestScore = math.huge
+	local bestSpot = nil
+
+	for i = 1, #spots do
+		local spot = spots[i]
+		local dx = spot.x - builderX
+		local dz = spot.z - builderZ
+		local dist = math.sqrt(dx * dx + dz * dz)
+
+		if dist > 1 then  -- avoid division by zero
+			local dirX = dx / dist
+			local dirZ = dz / dist
+			local dotProduct = dirX * toCenterX + dirZ * toCenterZ
+			-- Spots toward center get lower score (preferred)
+			local score = dist * (1.0 - frontBias * math.max(0, dotProduct))
+
+			if score < bestScore then
+				local bx, by, bz = spPos2BuildPos(self.mexDefId, spot.x, spot.y or 0, spot.z)
+				local canBuild = spTestBuildOrder(self.mexDefId, bx, by, bz, 0)
+				if canBuild and canBuild > 0 then
+					bestScore = score
+					bestSpot = { x = bx, y = by, z = bz }
+				end
+			end
+		end
+	end
+
+	return bestSpot
+end
+
+------------------------------------------------------------------------
+-- Parameterized Building Logic
+------------------------------------------------------------------------
+
+function J4Logistics:BuildMexWith(builderId, useFrontBias)
+	if not builderId or not self.mexDefId then return false end
+
+	local x, _, z = spGetUnitPosition(builderId)
 	if not x then return false end
 
-	local spot = self:FindNearestBuildableSpot(x, z)
+	local spot
+	if useFrontBias then
+		spot = self:FindBestBuildableSpot(x, z)
+	else
+		spot = self:FindNearestBuildableSpot(x, z)
+	end
+
 	if not spot then
-		self.ai:Log("j4_no_mex_spot", {})
+		self.ai:Log("j4_no_mex_spot", { builder_id = builderId })
 		return false
 	end
 
@@ -137,36 +239,43 @@ function J4Logistics:BuildMex()
 		mex_type = self.mexName,
 		target_x = spot.x,
 		target_z = spot.z,
+		builder_id = builderId,
 	})
 
-	self.ai:SendOrder(self.commanderId, -self.mexDefId, { spot.x, spot.y, spot.z, 0 }, 0)
+	self.ai:SendOrder(builderId, -self.mexDefId, { spot.x, spot.y, spot.z, 0 }, 0)
 	return true
 end
 
-function J4Logistics:BuildEnergy()
-	if not self.commanderId or not self.energyDefId then return false end
+function J4Logistics:BuildEnergyWith(builderId)
+	if not builderId or not self.energyDefId then return false end
 
-	local x, _, z = spGetUnitPosition(self.commanderId)
+	local x, _, z = spGetUnitPosition(builderId)
 	if not x then return false end
 
-	-- Build energy near commander
-	local bx, by, bz = spPos2BuildPos(self.energyDefId, x + 64, spGetGroundHeight(x + 64, z) or 0, z)
-	local canBuild = spTestBuildOrder(self.energyDefId, bx, by, bz, 0)
+	-- Build energy in a line extending away from builder toward map center
+	local mapCenterX = Game.mapSizeX * 0.5
+	local mapCenterZ = Game.mapSizeZ * 0.5
+	local dirX = (mapCenterX - x) > 0 and 1 or -1
+	local dirZ = (mapCenterZ - z) > 0 and 1 or -1
 
-	-- Try a few offsets if first position is blocked
-	if not canBuild or canBuild == 0 then
-		local offsets = { {-64, 0}, {0, 64}, {0, -64}, {128, 0}, {-128, 0}, {0, 128}, {0, -128} }
-		for _, off in ipairs(offsets) do
-			bx, by, bz = spPos2BuildPos(self.energyDefId, x + off[1], spGetGroundHeight(x + off[1], z + off[2]) or 0, z + off[2])
-			canBuild = spTestBuildOrder(self.energyDefId, bx, by, bz, 0)
-			if canBuild and canBuild > 0 then
-				break
-			end
+	local offsets = {
+		{dirX * 128, 0}, {dirX * 256, 0}, {dirX * 384, 0},
+		{0, dirZ * 128}, {0, dirZ * 256}, {0, dirZ * 384},
+		{dirX * 128, dirZ * 128}, {dirX * 256, dirZ * 128},
+		{-dirX * 128, 0}, {0, -dirZ * 128},
+	}
+
+	local bx, by, bz, canBuild
+	for _, off in ipairs(offsets) do
+		bx, by, bz = spPos2BuildPos(self.energyDefId, x + off[1], spGetGroundHeight(x + off[1], z + off[2]) or 0, z + off[2])
+		canBuild = spTestBuildOrder(self.energyDefId, bx, by, bz, 0)
+		if canBuild and canBuild > 0 then
+			break
 		end
 	end
 
 	if not canBuild or canBuild == 0 then
-		self.ai:Log("j4_no_energy_spot", {})
+		self.ai:Log("j4_no_energy_spot", { builder_id = builderId })
 		return false
 	end
 
@@ -174,36 +283,67 @@ function J4Logistics:BuildEnergy()
 		energy_type = self.energyName,
 		target_x = bx,
 		target_z = bz,
+		builder_id = builderId,
 	})
 
-	self.ai:SendOrder(self.commanderId, -self.energyDefId, { bx, by, bz, 0 }, 0)
+	self.ai:SendOrder(builderId, -self.energyDefId, { bx, by, bz, 0 }, 0)
 	return true
 end
 
+-- Thin wrappers for commander (backward-compatible names)
+function J4Logistics:BuildMex()
+	-- Opening phase uses nearest, expand phase uses front-biased
+	return self:BuildMexWith(self.commanderId, self.buildPhase == "expand")
+end
+
+function J4Logistics:BuildEnergy()
+	return self:BuildEnergyWith(self.commanderId)
+end
+
 function J4Logistics:BuildFactory()
-	if not self.commanderId or not self.factoryDefId then return false end
+	return self:BuildFactoryWith(self.commanderId)
+end
 
-	local x, _, z = spGetUnitPosition(self.commanderId)
-	if not x then return false end
+function J4Logistics:BuildFactoryWith(builderId)
+	if not builderId or not self.factoryDefId then return false end
 
-	-- Build factory near commander but offset
-	local bx, by, bz = spPos2BuildPos(self.factoryDefId, x + 96, spGetGroundHeight(x + 96, z + 96) or 0, z + 96)
-	local canBuild = spTestBuildOrder(self.factoryDefId, bx, by, bz, 0)
-
-	-- Try offsets if blocked
-	if not canBuild or canBuild == 0 then
-		local offsets = { {-96, -96}, {96, -96}, {-96, 96}, {0, 128}, {128, 0}, {-128, 0}, {0, -128} }
-		for _, off in ipairs(offsets) do
-			bx, by, bz = spPos2BuildPos(self.factoryDefId, x + off[1], spGetGroundHeight(x + off[1], z + off[2]) or 0, z + off[2])
-			canBuild = spTestBuildOrder(self.factoryDefId, bx, by, bz, 0)
-			if canBuild and canBuild > 0 then
+	-- Try to build near existing factory for nano turret coverage
+	local baseX, baseZ
+	for fid, _ in pairs(self.ai.units.factories) do
+		if spGetUnitDefID(fid) then
+			local fx, _, fz = spGetUnitPosition(fid)
+			if fx then
+				baseX, baseZ = fx, fz
 				break
 			end
 		end
 	end
 
+	-- Fallback to builder position
+	if not baseX then
+		local x, _, z = spGetUnitPosition(builderId)
+		baseX, baseZ = x, z
+	end
+	if not baseX then return false end
+
+	local offsets = {
+		{96, 96}, {-96, -96}, {96, -96}, {-96, 96},
+		{0, 128}, {128, 0}, {-128, 0}, {0, -128},
+		{256, 0}, {-256, 0}, {0, 256}, {0, -256},
+		{256, 256}, {-256, 256}, {256, -256}, {-256, -256},
+	}
+
+	local bx, by, bz, canBuild
+	for _, off in ipairs(offsets) do
+		bx, by, bz = spPos2BuildPos(self.factoryDefId, baseX + off[1], spGetGroundHeight(baseX + off[1], baseZ + off[2]) or 0, baseZ + off[2])
+		canBuild = spTestBuildOrder(self.factoryDefId, bx, by, bz, 0)
+		if canBuild and canBuild > 0 then
+			break
+		end
+	end
+
 	if not canBuild or canBuild == 0 then
-		self.ai:Log("j4_no_factory_spot", {})
+		self.ai:Log("j4_no_factory_spot", { builder_id = builderId })
 		return false
 	end
 
@@ -211,10 +351,169 @@ function J4Logistics:BuildFactory()
 		factory_type = self.factoryName,
 		target_x = bx,
 		target_z = bz,
+		builder_id = builderId,
 	})
 
-	self.ai:SendOrder(self.commanderId, -self.factoryDefId, { bx, by, bz, 0 }, 0)
+	self.ai:SendOrder(builderId, -self.factoryDefId, { bx, by, bz, 0 }, 0)
 	return true
+end
+
+------------------------------------------------------------------------
+-- Nano Turret Support
+------------------------------------------------------------------------
+
+function J4Logistics:DiscoverConstructorBuildOptions(conDefId)
+	local buildOptions = UnitDefs[conDefId].buildOptions
+	if not buildOptions then return end
+
+	for _, optDefId in ipairs(buildOptions) do
+		local def = UnitDefs[optDefId]
+		if def and def.isBuilder
+			and (not def.speed or def.speed == 0)
+			and not def.isFactory
+			and not (def.extractsMetal and def.extractsMetal > 0) then
+			-- Static builder that is not a factory or mex = nano turret
+			self.nanoTurretDefId = optDefId
+			self.ai:Log("j4_nano_discovered", {
+				nano_name = def.name,
+				nano_cost = def.metalCost,
+			})
+			break
+		end
+	end
+end
+
+function J4Logistics:BuildNanoTurretNearFactory(conId)
+	if not self.nanoTurretDefId then return false end
+
+	-- Find the first alive factory
+	local factoryId = nil
+	for fid, _ in pairs(self.ai.units.factories) do
+		if spGetUnitDefID(fid) then
+			factoryId = fid
+			break
+		end
+	end
+	if not factoryId then return false end
+
+	local fx, _, fz = spGetUnitPosition(factoryId)
+	if not fx then return false end
+
+	-- Try offsets within 400 elmos (nano build range) of factory
+	local offsets = {
+		{200, 0}, {-200, 0}, {0, 200}, {0, -200},
+		{200, 200}, {-200, 200}, {200, -200}, {-200, -200},
+		{300, 0}, {-300, 0}, {0, 300}, {0, -300},
+	}
+
+	for _, off in ipairs(offsets) do
+		local tx = fx + off[1]
+		local tz = fz + off[2]
+		local bx, by, bz = spPos2BuildPos(self.nanoTurretDefId, tx, spGetGroundHeight(tx, tz) or 0, tz)
+		local canBuild = spTestBuildOrder(self.nanoTurretDefId, bx, by, bz, 0)
+		if canBuild and canBuild > 0 then
+			self.ai:SendOrder(conId, -self.nanoTurretDefId, { bx, by, bz, 0 }, 0)
+			self.nanoTurretOrdered = true
+			self.ai:Log("j4_build_nano", {
+				nano_name = UnitDefs[self.nanoTurretDefId].name,
+				target_x = bx,
+				target_z = bz,
+				builder_id = conId,
+			})
+			return true
+		end
+	end
+
+	self.ai:Log("j4_no_nano_spot", { builder_id = conId })
+	return false
+end
+
+------------------------------------------------------------------------
+-- Constructor Task Assignment
+------------------------------------------------------------------------
+
+function J4Logistics:AssignConstructorTasks()
+	for conId, conData in pairs(self.constructors) do
+		-- Verify alive
+		if not spGetUnitDefID(conId) then
+			if conData.task == "build_nano" then
+				self.nanoTurretOrdered = false
+			end
+			self.constructors[conId] = nil
+			self.constructorCount = self.constructorCount - 1
+		else
+			-- Check if idle (no commands)
+			local cmds = spGetUnitCommands(conId, 1)
+			if cmds and #cmds == 0 then
+				self:AssignSingleConstructor(conId, conData)
+			end
+		end
+	end
+end
+
+function J4Logistics:AssignSingleConstructor(conId, conData)
+	-- Priority 0: Build factory when income exceeds factory capacity
+	-- Threshold: need income > (factories + 1) * 8 to justify a new factory
+	local factoryCount = self.ai.unitCount.factories or 0
+	if not self.factoryBuildPending then
+		local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+		if mInc and mInc > (factoryCount + 1) * 8 then
+			if self:BuildFactoryWith(conId) then
+				conData.task = "build_factory"
+				self.factoryBuildPending = true
+				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_factory" })
+				return
+			end
+		end
+	end
+
+	-- Priority 1: Expand economy (always primary)
+	if self:ConstructorExpandEconomy(conId, conData) then
+		return
+	end
+
+	-- Priority 2: Build nano turret when floating resources
+	if not self.nanoTurretOrdered and self.nanoTurretDefId then
+		local mCur, mStor = spGetTeamResources(self.ai.id, "metal")
+		if mCur and mStor and mStor > 0 and mCur > mStor * 0.8 then
+			if self:BuildNanoTurretNearFactory(conId) then
+				conData.task = "build_nano"
+				return
+			end
+		end
+	end
+end
+
+function J4Logistics:ConstructorExpandEconomy(conId, conData)
+	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
+
+	-- Priority 1: fix energy stall
+	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		if self:BuildEnergyWith(conId) then
+			conData.task = "build_energy"
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy" })
+			return true
+		end
+	end
+
+	-- Priority 2: build mexes (front-biased)
+	if self:BuildMexWith(conId, true) then
+		conData.task = "build_mex"
+		self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_mex" })
+		return true
+	end
+
+	-- Priority 3: build energy if floating metal
+	if mCur and mStor and mStor > 0 and mCur > mStor * 0.7 then
+		if self:BuildEnergyWith(conId) then
+			conData.task = "build_energy"
+			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy" })
+			return true
+		end
+	end
+
+	return false
 end
 
 ------------------------------------------------------------------------
@@ -225,19 +524,77 @@ function J4Logistics:ExpandEconomy()
 	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
 	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
 
-	-- Priority 1: Prevent energy stall
-	if eInc and eExp and eInc < eExp * 1.2 then
-		self:BuildEnergy()
-		return
+	-- Priority 1: Prevent energy stall ONLY if actively stalling (income < expense)
+	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		if self:BuildEnergy() then
+			return
+		end
+		-- Energy spot not found — fall through to try mexes instead
 	end
 
-	-- Priority 2: More mexes if spots available
+	-- Priority 2: Always try to expand mexes — this is the primary growth driver
 	if self:BuildMex() then
 		return
 	end
 
-	-- Priority 3: More energy (always useful)
-	self:BuildEnergy()
+	-- Priority 3: Build energy only if floating metal (>70% storage full)
+	if mCur and mStor and mStor > 0 and mCur > mStor * 0.7 then
+		self:BuildEnergy()
+	end
+end
+
+------------------------------------------------------------------------
+-- Performance Metrics
+------------------------------------------------------------------------
+
+function J4Logistics:TrackEcoMetrics()
+	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
+
+	-- Metal overflow: storage > 80% full
+	if mCur and mStor and mStor > 0 and mCur > mStor * 0.8 then
+		self.overflowFrames = self.overflowFrames + 15
+	end
+
+	-- Metal stall: income < expense
+	if mInc and mExp and mExp > 0 and mInc < mExp then
+		self.metalStallFrames = self.metalStallFrames + 15
+	end
+
+	-- Energy stall: income < expense * 1.1
+	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		self.energyStallFrames = self.energyStallFrames + 15
+	end
+
+	-- Idle builder frames (constructors only, not commander)
+	for conId, _ in pairs(self.constructors) do
+		if spGetUnitDefID(conId) then
+			local cmds = spGetUnitCommands(conId, 1)
+			if cmds and #cmds == 0 then
+				self.idleBuilderFrames = self.idleBuilderFrames + 15
+			end
+		end
+	end
+end
+
+function J4Logistics:GetPerformanceMetrics()
+	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
+	return {
+		metal_income = mInc or 0,
+		energy_income = eInc or 0,
+		metal_current = mCur or 0,
+		metal_storage = mStor or 0,
+		energy_current = eCur or 0,
+		mex_count = self.mexCount,
+		energy_count = self.energyCount,
+		constructor_count = self.constructorCount,
+		nano_turret_count = self.nanoTurretCount,
+		overflow_frames = self.overflowFrames,
+		metal_stall_frames = self.metalStallFrames,
+		energy_stall_frames = self.energyStallFrames,
+		idle_builder_frames = self.idleBuilderFrames,
+	}
 end
 
 ------------------------------------------------------------------------
@@ -247,6 +604,14 @@ end
 function J4Logistics:Update()
 	local frame = spGetGameFrame()
 	if frame % 15 ~= 3 then return end
+
+	-- Track eco performance metrics (15 frames per tick)
+	self:TrackEcoMetrics()
+
+	-- Manage constructors (runs regardless of commander state)
+	if self.buildPhase == "expand" then
+		self:AssignConstructorTasks()
+	end
 
 	if not self.commanderId then return end
 
@@ -267,8 +632,11 @@ function J4Logistics:Update()
 			self.buildPhase = "mex"
 		end
 	elseif self.buildPhase == "mex" then
-		if self.mexCount < 2 then
-			self:BuildMex()
+		if self.mexCount < self.initialMexTarget then
+			if not self:BuildMex() then
+				-- No buildable spots nearby, move on
+				self.buildPhase = "energy"
+			end
 		else
 			self.buildPhase = "energy"
 		end
@@ -334,10 +702,37 @@ function J4Logistics:UnitBuilt(unit, unitDefId, teamId)
 	-- Track factory completion
 	if def.isFactory then
 		self.factoryBuilt = true
+		self.factoryBuildPending = false
 		if self.buildPhase == "factory" then
 			self.buildPhase = "expand"
 		end
-		self.ai:Log("j4_factory_complete", { factory_name = def.name })
+		self.ai:Log("j4_factory_complete", { factory_name = def.name, count = self.ai.unitCount.factories })
+	end
+
+	-- Track nano turret completion
+	if self.nanoTurretDefId and defId == self.nanoTurretDefId then
+		self.nanoTurretCount = self.nanoTurretCount + 1
+		self.nanoTurretOrdered = false
+		self.ai:Log("j4_nano_complete", {
+			nano_name = def.name,
+			count = self.nanoTurretCount,
+		})
+	end
+
+	-- Track constructor completion
+	if self.ai.units.constructors and self.ai.units.constructors[uid] then
+		self.constructors[uid] = { defId = defId, task = "idle", targetId = nil }
+		self.constructorCount = self.constructorCount + 1
+		self.ai:Log("j4_constructor_ready", {
+			unit_id = uid,
+			unit_name = def.name,
+			count = self.constructorCount,
+		})
+
+		-- Discover nano turret from first constructor's build options
+		if not self.nanoTurretDefId then
+			self:DiscoverConstructorBuildOptions(defId)
+		end
 	end
 end
 
@@ -348,5 +743,17 @@ function J4Logistics:UnitDead(unit)
 	if uid == self.commanderId then
 		self.commanderId = nil
 		self.ai:Log("j4_commander_lost", {})
+	end
+
+	if self.constructors[uid] then
+		-- Reset pending flags if this constructor was building something
+		if self.constructors[uid].task == "build_nano" then
+			self.nanoTurretOrdered = false
+		elseif self.constructors[uid].task == "build_factory" then
+			self.factoryBuildPending = false
+		end
+		self.constructors[uid] = nil
+		self.constructorCount = self.constructorCount - 1
+		self.ai:Log("j4_constructor_lost", { unit_id = uid, count = self.constructorCount })
 	end
 end

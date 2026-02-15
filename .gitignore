@@ -6,3 +6,4 @@
 *.iml
 .project
 *.code-workspace
+tools/headless_ai_test/runs/*

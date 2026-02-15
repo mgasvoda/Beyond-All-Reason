@@ -1,12 +1,22 @@
 -- J3 Operations — Combat Unit Management
--- Gathers combat units into attack groups.
--- Launches attack-move when group reaches threshold.
+-- Manages a single army pool with two states: ATTACKING and DEFENDING.
+-- ATTACKING: army has overmatch → FIGHT toward nearest enemy threat cell.
+-- DEFENDING: no overmatch → MOVE to midpoint between base and enemy.
+-- Uses overmatch (metal value comparison) to decide when to push.
 
 J3Operations = class(Module)
 
 local spGetGameFrame = Spring.GetGameFrame
 local spGetUnitDefID = Spring.GetUnitDefID
+local spGetUnitHealth = Spring.GetUnitHealth
 local spGetGroundHeight = Spring.GetGroundHeight
+
+-- Overmatch constants
+local OVERMATCH_RATIO = 1.0  -- attack at parity (don't wait for huge advantage)
+local MIN_ATTACK_SIZE = 6    -- never attack with fewer than 6 units
+local ORDER_INTERVAL = 90    -- re-issue orders every 3s to keep army cohesive
+local PATIENCE_FRAMES = 3600 -- after 2 min defending, attack anyway
+local COM_THREAT_DISCOUNT = 0.7  -- discount commander threat by 70% (beatable with mass)
 
 function J3Operations:Name()
 	return "J3Operations"
@@ -17,12 +27,18 @@ function J3Operations:internalName()
 end
 
 function J3Operations:Init()
-	self.state = "GATHERING"
-	self.combatGroup = {}      -- {[unitId] = true}
-	self.combatGroupCount = 0
-	self.attackThreshold = 8
-	self.retreatThreshold = 3
-	self.lastRequestFrame = 0
+	self.state = "DEFENDING"
+	self.army = {}               -- {[unitId] = true}
+	self.armyCount = 0
+	self.lastOrderFrame = 0
+	self.defendingSince = 0      -- frame when we entered DEFENDING
+	self.committedAttack = false  -- true when patience expired; stay attacking
+
+	-- Performance counters (cumulative)
+	self.totalMetalLost = 0
+	self.totalUnitsLost = 0
+	self.attackingFrames = 0
+	self.defendingFrames = 0
 
 	self.ai:Log("j3_init", {})
 end
@@ -32,54 +48,112 @@ end
 ------------------------------------------------------------------------
 
 function J3Operations:ClaimNewCombat()
-	-- Scan mobile units registry for unclaimed combat units
+	local hadUnits = self.armyCount > 0
 	for uid, data in pairs(self.ai.units.mobile) do
-		if not self.combatGroup[uid] then
+		if not self.army[uid] then
 			-- Skip units claimed by J2 as scouts
 			if not (self.ai.j2 and self.ai.j2.scoutIds[uid]) then
-				self.combatGroup[uid] = true
-				self.combatGroupCount = self.combatGroupCount + 1
+				-- Only claim units that are fully constructed
+				local _, _, _, _, buildProgress = spGetUnitHealth(uid)
+				if buildProgress and buildProgress >= 1 then
+					self.army[uid] = true
+					self.armyCount = self.armyCount + 1
+				end
 			end
 		end
+	end
+	-- Start patience timer when first combat unit is claimed
+	if not hadUnits and self.armyCount > 0 and self.defendingSince == 0 then
+		self.defendingSince = spGetGameFrame()
 	end
 end
 
 function J3Operations:PruneDead()
-	for uid, _ in pairs(self.combatGroup) do
+	for uid, _ in pairs(self.army) do
 		if not spGetUnitDefID(uid) then
-			self.combatGroup[uid] = nil
-			self.combatGroupCount = self.combatGroupCount - 1
+			self.army[uid] = nil
+			self.armyCount = self.armyCount - 1
 		end
 	end
 end
 
 ------------------------------------------------------------------------
--- Attack Execution
+-- Army Value
 ------------------------------------------------------------------------
 
-function J3Operations:LaunchAttack()
-	if not self.ai.j2 then return end
+function J3Operations:GetArmyMetalValue()
+	local total = 0
+	for uid, _ in pairs(self.army) do
+		local defId = spGetUnitDefID(uid)
+		if defId then
+			local def = UnitDefs[defId]
+			total = total + (def and def.metalCost or 0)
+		end
+	end
+	return total
+end
 
-	local target = self.ai.j2:GetBestAttackTarget()
-	if not target then return end
+------------------------------------------------------------------------
+-- Positioning
+------------------------------------------------------------------------
 
+function J3Operations:GetDefensePosition()
+	if not self.ai._initialized or not self.ai.startPos then return nil end
+
+	local startX = self.ai.startPos[1]
+	local startZ = self.ai.startPos[3]
+
+	local enemyBase = self.ai.j2 and self.ai.j2:GetEstimatedEnemyBase()
+	if not enemyBase then
+		return { x = startX, y = spGetGroundHeight(startX, startZ) or 0, z = startZ }
+	end
+
+	-- Midpoint between our base and enemy base
+	local midX = (startX + enemyBase.x) * 0.5
+	local midZ = (startZ + enemyBase.z) * 0.5
+	return {
+		x = midX,
+		y = spGetGroundHeight(midX, midZ) or 0,
+		z = midZ,
+	}
+end
+
+------------------------------------------------------------------------
+-- Order Execution
+------------------------------------------------------------------------
+
+function J3Operations:IssueArmyOrders()
 	local unitIds = {}
-	for uid, _ in pairs(self.combatGroup) do
+	for uid, _ in pairs(self.army) do
 		if spGetUnitDefID(uid) then
 			unitIds[#unitIds + 1] = uid
 		end
 	end
-
 	if #unitIds == 0 then return end
 
-	-- CMD.FIGHT = 16 (attack-move to target position)
-	self.ai:SendGroupOrder(unitIds, 16, { target.x, target.y, target.z }, 0)
+	if self.state == "ATTACKING" then
+		local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
+		if target then
+			-- CMD.FIGHT = 16 (attack-move to target position)
+			self.ai:SendGroupOrder(unitIds, 16, { target.x, target.y, target.z }, 0)
+		end
+	else
+		-- DEFENDING: FIGHT-move to defense position (engage enemies encountered)
+		local pos = self:GetDefensePosition()
+		if pos then
+			-- CMD.FIGHT = 16 (attack-move, engages enemies on the way)
+			self.ai:SendGroupOrder(unitIds, 16, { pos.x, pos.y, pos.z }, 0)
+		end
+	end
 
-	self.ai:Log("j3_attack_order", {
-		unit_count = #unitIds,
-		target_x = target.x,
-		target_z = target.z,
+	self.lastOrderFrame = spGetGameFrame()
+
+	local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
+	self.ai:Log("j3_orders_issued", {
 		state = self.state,
+		unit_count = #unitIds,
+		army_metal = self:GetArmyMetalValue(),
+		target_threat = target and target.threat or 0,
 	})
 end
 
@@ -91,41 +165,78 @@ function J3Operations:Update()
 	local frame = spGetGameFrame()
 	if frame % 30 ~= 15 then return end
 
-	-- Request combat units from J1 every 3 seconds (90 frames)
-	if self.ai.j1 and frame - self.lastRequestFrame >= 90 then
-		self.ai.j1:RequestUnit("combat", 5)
-		self.lastRequestFrame = frame
-	end
-
 	-- Prune dead units
 	self:PruneDead()
 
-	-- Claim new combat units
+	-- Claim new combat units into army
 	self:ClaimNewCombat()
 
-	-- State machine
-	if self.state == "GATHERING" then
-		if self.combatGroupCount >= self.attackThreshold then
-			self.state = "ATTACKING"
-			self:LaunchAttack()
-			self.ai:Log("j3_state_change", {
-				new_state = "ATTACKING",
-				group_size = self.combatGroupCount,
-			})
-		end
-	elseif self.state == "ATTACKING" then
-		if self.combatGroupCount <= self.retreatThreshold then
-			self.state = "GATHERING"
-			self.ai:Log("j3_state_change", {
-				new_state = "GATHERING",
-				group_size = self.combatGroupCount,
-			})
+	-- Determine state based on overmatch
+	local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
+	local hasOvermatch = false
+	local armyMetal = self:GetArmyMetalValue()
+	local targetThreat = target and target.threat or 0
+
+	if self.armyCount >= MIN_ATTACK_SIZE then
+		if self.committedAttack then
+			-- Already committed to attack (patience expired) — stay attacking
+			hasOvermatch = true
+		elseif targetThreat > 0 then
+			-- Enemy observed: require metal overmatch
+			-- Discount commander threat (commanders are beatable with mass)
+			local comThreat = target and target.commander_threat or 0
+			local effectiveThreat = targetThreat - comThreat * COM_THREAT_DISCOUNT
+			hasOvermatch = (armyMetal >= effectiveThreat * OVERMATCH_RATIO)
 		else
-			-- Re-issue attack command every 5 seconds (150 frames)
-			if frame % 150 == 15 then
-				self:LaunchAttack()
-			end
+			-- No known armed enemy threat: attack toward target
+			hasOvermatch = true
 		end
+
+		-- Patience: if we've been defending too long, attack anyway
+		if not hasOvermatch and self.defendingSince > 0
+			and frame - self.defendingSince >= PATIENCE_FRAMES then
+			hasOvermatch = true
+			self.committedAttack = true
+			self.ai:Log("j3_patience_expired", {
+				defending_frames = frame - self.defendingSince,
+				army_metal = armyMetal,
+				target_threat = targetThreat,
+			})
+		end
+	else
+		-- Too few units: cancel committed attack, go back to defending
+		if self.committedAttack then
+			self.committedAttack = false
+		end
+	end
+
+	-- Track time in each state (30 frames per update tick)
+	if self.state == "ATTACKING" then
+		self.attackingFrames = self.attackingFrames + 30
+	elseif self.armyCount > 0 then
+		self.defendingFrames = self.defendingFrames + 30
+	end
+
+	local newState = hasOvermatch and "ATTACKING" or "DEFENDING"
+
+	if newState ~= self.state then
+		self.state = newState
+		if newState == "DEFENDING" then
+			self.defendingSince = frame
+		else
+			self.defendingSince = 0
+		end
+		self:IssueArmyOrders()
+		self.ai:Log("j3_state_change", {
+			new_state = self.state,
+			army_size = self.armyCount,
+			army_metal = armyMetal,
+			target_threat = targetThreat,
+		})
+	elseif frame - self.lastOrderFrame >= ORDER_INTERVAL then
+		-- Re-issue orders periodically to keep army cohesive
+		-- and to pick up newly joined units
+		self:IssueArmyOrders()
 	end
 end
 
@@ -137,18 +248,32 @@ function J3Operations:UnitDead(unit)
 	if not unit then return end
 	local uid = unit:ID()
 
-	if self.combatGroup[uid] then
-		self.combatGroup[uid] = nil
-		self.combatGroupCount = self.combatGroupCount - 1
-
-		-- Check if we need to retreat
-		if self.state == "ATTACKING" and self.combatGroupCount <= self.retreatThreshold then
-			self.state = "GATHERING"
-			self.ai:Log("j3_state_change", {
-				new_state = "GATHERING",
-				group_size = self.combatGroupCount,
-				reason = "losses",
-			})
+	if self.army[uid] then
+		-- Track combat losses
+		local defId = spGetUnitDefID(uid)
+		if defId then
+			local def = UnitDefs[defId]
+			self.totalMetalLost = self.totalMetalLost + (def and def.metalCost or 0)
 		end
+		self.totalUnitsLost = self.totalUnitsLost + 1
+
+		self.army[uid] = nil
+		self.armyCount = self.armyCount - 1
 	end
+end
+
+------------------------------------------------------------------------
+-- Performance Metrics API
+------------------------------------------------------------------------
+
+function J3Operations:GetPerformanceMetrics()
+	return {
+		army_size = self.armyCount,
+		army_metal = self:GetArmyMetalValue(),
+		state = self.state,
+		total_metal_lost = self.totalMetalLost,
+		total_units_lost = self.totalUnitsLost,
+		attacking_frames = self.attackingFrames,
+		defending_frames = self.defendingFrames,
+	}
 end

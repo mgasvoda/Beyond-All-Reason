@@ -1,0 +1,71 @@
+[GAME]
+{
+	MapName=Quicksilver Remake 1.24;
+	GameType=Beyond All Reason $VERSION;
+	GameStartDelay=0;
+	StartPosType=2;
+	RecordDemo=1;
+	MyPlayerName=Spectator;
+	IsHost=1;
+
+	[MODOPTIONS]
+	{
+		debugcommands=1:cheat|2:globallos;
+		deathmode=com;
+		MaxUnits=500;
+	}
+
+	[PLAYER0]
+	{
+		Name=Spectator;
+		Spectator=1;
+	}
+
+	[AI0]
+	{
+		Name=LLM_AI_Bot;
+		ShortName=LLM_AI;
+		Team=0;
+		Host=0;
+	}
+
+	[AI1]
+	{
+		Name=SimpleAI_Bot;
+		ShortName=SimpleAI;
+		Team=1;
+		Host=0;
+	}
+
+	[TEAM0]
+	{
+		TeamLeader=0;
+		AllyTeam=0;
+		Side=Armada;
+		RgbColor=0.2 0.4 1.0;
+	}
+
+	[TEAM1]
+	{
+		TeamLeader=0;
+		AllyTeam=1;
+		Side=Cortex;
+		RgbColor=1.0 0.2 0.2;
+	}
+
+	[ALLYTEAM0]
+	{
+		StartRectLeft=0;
+		StartRectTop=0;
+		StartRectRight=0.4;
+		StartRectBottom=1;
+	}
+
+	[ALLYTEAM1]
+	{
+		StartRectLeft=0.6;
+		StartRectTop=0;
+		StartRectRight=1;
+		StartRectBottom=1;
+	}
+}

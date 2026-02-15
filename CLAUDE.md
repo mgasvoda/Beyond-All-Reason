@@ -29,6 +29,25 @@ docker compose -f tools/headless_testing/docker-compose.yml up
 ```
 Tests run on every PR via GitHub Actions. Test files are in `common/testing/` and `luaui/Tests/`.
 
+### Headless AI Skirmish
+```bash
+# From repo root — runs LLM_AI vs SimpleAI headlessly, no GUI needed
+cd tools/headless_ai_test
+./run_headless.sh startscript_ai_skirmish.txt 60   # 60s timeout
+./run_headless.sh startscript_ai_skirmish.txt 300  # 5min run
+./run_headless.sh startscript_ai_skirmish.txt 0    # run until game ends (com death)
+```
+Uses the local `spring-headless` binary (in `engine/`) to run a full game simulation without graphics. Outputs are collected into `tools/headless_ai_test/runs/<timestamp>/`:
+- `llmai_events.log` — Extracted `[LLMAI]` JSON events for AI behavior analysis
+- `console.log` — Full engine stdout
+- `infolog.txt` — Engine log
+- `errors.log` — Filtered errors/warnings
+- `replay.sdfz` — Game replay (if game ended cleanly)
+
+Edit the start script (`startscript_ai_skirmish.txt`) to change map, AI matchup, or mod options. Available Lua AIs are defined in `luaai.lua`.
+
+**Dev loop:** edit AI code → `./run_headless.sh` → read `llmai_events.log` → iterate.
+
 ### Running the game for manual testing
 Requires a BAR installation with `devmode.txt` in the data directory. This repo must be cloned into `data/games/BAR.sdd`. Select "Beyond All Reason Dev" in Settings > Developer > Singleplayer.
 

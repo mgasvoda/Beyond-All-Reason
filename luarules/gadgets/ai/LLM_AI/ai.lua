@@ -133,7 +133,9 @@ function LLM_AI:SendGroupOrder(unitIds, cmdId, params, options)
 	for i = 1, #unitIds do
 		idParts[i] = tostring(unitIds[i])
 	end
-	local idStr = table.concat(idParts, "|")
+	-- Use comma separator (not pipe) — STGO's StringToTable creates nested
+	-- arrays for pipes, but GiveOrderToUnitArray needs a flat array of IDs
+	local idStr = table.concat(idParts, ",")
 
 	local paramStr
 	if type(params) == "table" then
@@ -165,6 +167,7 @@ function LLM_AI:InitRegistry()
 		factories = {},
 		mexes = {},
 		energy = {},
+		constructors = {},
 		mobile = {},
 		other = {},
 	}
@@ -173,6 +176,7 @@ function LLM_AI:InitRegistry()
 		factories = 0,
 		mexes = 0,
 		energy = 0,
+		constructors = 0,
 		mobile = 0,
 		other = 0,
 	}
@@ -189,11 +193,13 @@ function LLM_AI:RegisterUnit(uid, defId, def, name)
 		category = "factories"
 	elseif def.extractsMetal and def.extractsMetal > 0 then
 		category = "mexes"
-	elseif def.energyMake and def.energyMake > 0
+	elseif ((def.energyMake and def.energyMake > 0) or (def.energyUpkeep and def.energyUpkeep < 0))
 		and not (def.extractsMetal and def.extractsMetal > 0)
 		and not def.isFactory
 		and not (def.speed and def.speed > 0) then
 		category = "energy"
+	elseif def.speed and def.speed > 0 and def.isBuilder and not COMMANDER_NAMES[name] then
+		category = "constructors"
 	elseif def.speed and def.speed > 0 and def.weapons and #def.weapons > 0 then
 		category = "mobile"
 	else
@@ -279,6 +285,21 @@ function LLM_AI:LogFullState()
 	})
 end
 
+function LLM_AI:LogPerformanceSnapshot()
+	local perf = {}
+	-- Collect metrics from each module that supports it
+	if self.j2 and self.j2.GetPerformanceMetrics then
+		perf.j2 = self.j2:GetPerformanceMetrics()
+	end
+	if self.j3 and self.j3.GetPerformanceMetrics then
+		perf.j3 = self.j3:GetPerformanceMetrics()
+	end
+	if self.j4 and self.j4.GetPerformanceMetrics then
+		perf.j4 = self.j4:GetPerformanceMetrics()
+	end
+	self:Log("perf_snapshot", perf)
+end
+
 ------------------------------------------------------------------------
 -- AI Lifecycle
 ------------------------------------------------------------------------
@@ -351,6 +372,7 @@ function LLM_AI:Update()
 	-- Periodic full state logging (every 10 seconds = 300 frames)
 	if frame > 0 and frame % 300 == 0 then
 		self:LogFullState()
+		self:LogPerformanceSnapshot()
 	end
 end
 
@@ -390,6 +412,9 @@ function LLM_AI:UnitBuilt(unit, unitDefId, teamId)
 	local def = defId and UnitDefs[defId]
 	local name = def and def.name or "unknown"
 
+	-- Skip critters
+	if name:sub(1, 8) == "critter_" then return end
+
 	self:Log("unit_built", { unit_id = uid, unit_name = name })
 
 	for i, m in ipairs(self.modules) do
@@ -410,10 +435,19 @@ function LLM_AI:UnitDead(unit, unitDefId, teamId, attackerId, attackerDefId, att
 	local uid = unit:ID()
 	local defId = spGetUnitDefID(uid)
 	local def = defId and UnitDefs[defId]
+	local name = def and def.name or "unknown"
 
+	-- Skip critters
+	if name:sub(1, 8) == "critter_" then return end
+
+	local unitTeam = unit:Team()
 	self:Log("unit_dead", {
 		unit_id = uid,
-		unit_name = def and def.name or "unknown",
+		unit_name = name,
+		unit_team = unitTeam,
+		metal_cost = def and def.metalCost or 0,
+		is_own = unitTeam == self.id,
+		attacker_team = attackerTeamId or -1,
 	})
 
 	-- Remove from registry
@@ -430,14 +464,19 @@ function LLM_AI:UnitDamaged(unit, attacker, damage)
 end
 
 function LLM_AI:UnitEnteredLos(unitID, unitTeam, allyTeam, unitDefID)
-	if unitTeam ~= self.id then
-		local def = unitDefID and UnitDefs[unitDefID]
-		self:Log("enemy_spotted", {
-			unit_id = unitID,
-			unit_name = def and def.name or "unknown",
-			unit_team = unitTeam,
-		})
-	end
+	if unitTeam == self.id then return end
+
+	local def = unitDefID and UnitDefs[unitDefID]
+	local name = def and def.name or "unknown"
+
+	-- Skip critters (neutral Gaia units like goldfish, gulls, ducks)
+	if name:sub(1, 8) == "critter_" then return end
+
+	self:Log("enemy_spotted", {
+		unit_id = unitID,
+		unit_name = name,
+		unit_team = unitTeam,
+	})
 
 	for i, m in ipairs(self.modules) do
 		m:UnitEnteredLos(unitID, unitTeam, allyTeam, unitDefID)
@@ -464,7 +503,11 @@ end
 
 function LLM_AI:GameEnd()
 	self.gameend = true
-	self:Log("game_end", {})
+	-- Log final performance snapshot before ending
+	self:LogPerformanceSnapshot()
+	self:Log("game_end", {
+		final_frame = spGetGameFrame(),
+	})
 	for i, m in ipairs(self.modules) do
 		m:GameEnd()
 	end
