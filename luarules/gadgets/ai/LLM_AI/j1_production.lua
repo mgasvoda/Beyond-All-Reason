@@ -37,7 +37,7 @@ function J1Production:Init()
 	self.scoutDefId = nil     -- best scout unit discovered (shared across factories)
 	self.combatDefId = nil    -- best combat unit discovered
 	self.constructorDefId = nil -- best constructor unit discovered
-	self.pendingBuilds = { scout = 0, constructor = 0 }  -- in-production counts
+	self.pendingBuilds = { scout = 0, constructor = 0, t2_constructor = 0 }  -- in-production counts
 	self.unitToFactory = {}   -- {[unitId] = factoryId} maps in-construction units to their factory
 
 	self.ai:Log("j1_init", {})
@@ -113,8 +113,12 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 	-- Default combat unit is the raider (cheap, fast, good for map control)
 	local defaultCombatDefId = combatUnits.raider
 
+	local factoryDef = UnitDefs[factoryDefId]
+	local techLevel = tonumber(factoryDef.customParams and factoryDef.customParams.techlevel) or 1
+
 	self.factories[factoryId] = {
 		defId = factoryDefId,
+		techLevel = techLevel,
 		scoutDefId = bestScoutDefId,
 		combatDefId = defaultCombatDefId,
 		combatUnits = combatUnits,  -- {[archetype] = defId}
@@ -144,6 +148,7 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 
 	self.ai:Log("j1_factory_analyzed", {
 		factory_id = factoryId,
+		tech_level = techLevel,
 		scout_unit = scoutName,
 		combat_units = combatLog,
 		default_combat = defaultName,
@@ -207,6 +212,10 @@ function J1Production:BuildUnit(factoryId, factoryData, category)
 		unitDefId = factoryData.scoutDefId or factoryData.combatDefId
 	elseif category == "constructor" then
 		unitDefId = factoryData.constructorDefId
+	elseif category == "t2_constructor" then
+		-- Only T2 factories can build T2 constructors
+		if factoryData.techLevel < 2 then return end
+		unitDefId = factoryData.constructorDefId
 	elseif COMBAT_ARCHETYPES[category] then
 		-- Archetype-specific combat unit (raider, riot, skirm, assault, aa)
 		unitDefId = self:ResolveCombatDefId(factoryData, category)
@@ -223,7 +232,7 @@ function J1Production:BuildUnit(factoryId, factoryData, category)
 	factoryData.pending = true
 
 	-- Track pending builds for triage de-duplication
-	if category == "scout" or category == "constructor" then
+	if category == "scout" or category == "constructor" or category == "t2_constructor" then
 		self.pendingBuilds[category] = (self.pendingBuilds[category] or 0) + 1
 	end
 
@@ -243,17 +252,35 @@ function J1Production:Update()
 	local frame = spGetGameFrame()
 	if frame % 15 ~= 7 then return end
 
+	-- Check if J4 wants factories paused for build power allocation
+	local shouldPause = self.ai.j4 and self.ai.j4:ShouldPauseFactory() or false
+
 	for factoryId, factoryData in pairs(self.factories) do
 		-- Verify factory is still alive
 		if not spGetUnitDefID(factoryId) then
 			self.factories[factoryId] = nil
 		elseif not factoryData.pending then
-			-- No pending build for this factory — decide what to build next
-			local bestNeed = self:GetBestProductionNeed()
-			if bestNeed then
-				self:BuildUnit(factoryId, factoryData, bestNeed.category)
+			-- Check factory pause
+			if shouldPause then
+				self.ai:Log("j1_factory_paused", { factory_id = factoryId })
 			else
-				self:BuildUnit(factoryId, factoryData, "combat")
+				-- No pending build for this factory — decide what to build next
+				local bestNeed = self:GetBestProductionNeed()
+				if bestNeed then
+					-- Route t2_constructor only to T2 factories; T1 factories build combat
+					if bestNeed.category == "t2_constructor" and factoryData.techLevel < 2 then
+						self:BuildUnit(factoryId, factoryData, "combat")
+					else
+						self:BuildUnit(factoryId, factoryData, bestNeed.category)
+					end
+				else
+					-- Default production: T2 factories build assault, T1 build combat (raider)
+					if factoryData.techLevel >= 2 then
+						self:BuildUnit(factoryId, factoryData, "assault")
+					else
+						self:BuildUnit(factoryId, factoryData, "combat")
+					end
+				end
 			end
 		end
 		-- If pending, do nothing — wait for UnitBuilt to clear it
@@ -295,11 +322,19 @@ function J1Production:UnitBuilt(unit, unitDefId, teamId)
 	end
 	self.unitToFactory[uid] = nil
 
-	-- Decrement pending build counts
-	if defId == self.scoutDefId then
-		self.pendingBuilds.scout = math.max(0, (self.pendingBuilds.scout or 0) - 1)
-	elseif defId == self.constructorDefId then
-		self.pendingBuilds.constructor = math.max(0, (self.pendingBuilds.constructor or 0) - 1)
+	-- Decrement pending build counts only for factory-produced units
+	if builderId and self.factories[builderId] then
+		if defId == self.scoutDefId then
+			self.pendingBuilds.scout = math.max(0, (self.pendingBuilds.scout or 0) - 1)
+		elseif def.isBuilder and def.speed and def.speed > 0 then
+			-- Constructor built — determine T1 or T2 based on tech level
+			local techLevel = tonumber(def.customParams and def.customParams.techlevel) or 1
+			if techLevel >= 2 then
+				self.pendingBuilds.t2_constructor = math.max(0, (self.pendingBuilds.t2_constructor or 0) - 1)
+			else
+				self.pendingBuilds.constructor = math.max(0, (self.pendingBuilds.constructor or 0) - 1)
+			end
+		end
 	end
 end
 

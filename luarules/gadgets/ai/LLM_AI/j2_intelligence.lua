@@ -52,6 +52,10 @@ function J2Intelligence:Init()
 	-- Enemy composition by archetype: {[archetype] = {count, metal}}
 	self.enemyComposition = {}
 
+	-- T2 detection
+	self.enemyHasT2 = false
+	self.enemyT2DetectedFrame = 0
+
 	-- Performance counters (cumulative)
 	self.totalEnemyKills = 0
 	self.totalEnemyMetalKilled = 0
@@ -215,6 +219,15 @@ end
 
 function J2Intelligence:GetEnemyComposition()
 	return self.enemyComposition
+end
+
+function J2Intelligence:EnemyHasT2()
+	return self.enemyHasT2
+end
+
+function J2Intelligence:EnemyHasAir()
+	local airData = self.enemyComposition.air
+	return airData and airData.count > 0 or false
 end
 
 ------------------------------------------------------------------------
@@ -589,6 +602,19 @@ function J2Intelligence:UnitEnteredLos(unitID, unitTeam, allyTeam, unitDefID)
 	if isBuilding then
 		self:RefineEnemyBase()
 	end
+
+	-- Detect enemy T2
+	if not self.enemyHasT2 and def then
+		local techLevel = tonumber(def.customParams and def.customParams.techlevel) or 1
+		if techLevel >= 2 then
+			self.enemyHasT2 = true
+			self.enemyT2DetectedFrame = spGetGameFrame()
+			self.ai:Log("j2_enemy_t2_detected", {
+				unit_name = def.name,
+				unit_id = unitID,
+			})
+		end
+	end
 end
 
 function J2Intelligence:UnitBuilt(unit, unitDefId, teamId)
@@ -681,5 +707,6 @@ function J2Intelligence:GetPerformanceMetrics()
 		total_enemy_metal_killed = self.totalEnemyMetalKilled,
 		total_enemy_buildings_killed = self.totalEnemyBuildingsKilled,
 		enemy_com_killed = self.enemyComKilled,
+		enemy_has_t2 = self.enemyHasT2,
 	}
 end

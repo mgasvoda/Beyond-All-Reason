@@ -206,7 +206,7 @@ function LLM_AI:RegisterUnit(uid, defId, def, name)
 		category = "other"
 	end
 
-	self.units[category][uid] = { defId = defId, name = name }
+	self.units[category][uid] = { defId = defId, name = name, techLevel = tonumber(def.customParams and def.customParams.techlevel) or 1 }
 	self.unitCount[category] = self.unitCount[category] + 1
 
 	return category

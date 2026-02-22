@@ -94,6 +94,28 @@ function J3Operations:GetArmyMetalValue()
 end
 
 ------------------------------------------------------------------------
+-- Overmatch Check
+------------------------------------------------------------------------
+
+function J3Operations:HasOvermatch()
+	local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
+	local armyMetal = self:GetArmyMetalValue()
+	local targetThreat = target and target.threat or 0
+
+	if self.armyCount < MIN_ATTACK_SIZE then return false end
+
+	if self.committedAttack then return true end
+
+	if targetThreat > 0 then
+		local comThreat = target and target.commander_threat or 0
+		local effectiveThreat = targetThreat - comThreat * COM_THREAT_DISCOUNT
+		return armyMetal >= effectiveThreat * OVERMATCH_RATIO
+	end
+
+	return true
+end
+
+------------------------------------------------------------------------
 -- Production Triage API (counter-based combat production)
 ------------------------------------------------------------------------
 
@@ -179,14 +201,27 @@ function J3Operations:GetProductionNeed()
 	-- Tier 2: Ground counter (priority 5)
 	local counter, dominantArch, dominantMetal, totalGroundMetal = self:DetermineCounter()
 	if counter then
+		local hasT2 = self.ai.j4 and self.ai.j4.t2FactoryBuilt or false
 		self.ai:Log("j3_counter_recommendation", {
 			tier = "ground_counter",
 			dominant_enemy_archetype = dominantArch,
 			dominant_enemy_metal = math.floor(dominantMetal),
 			recommended_counter = counter,
 			total_enemy_combat_metal = math.floor(totalGroundMetal),
+			has_t2 = hasT2,
 		})
+
+		-- When T2 factory is built and we don't have overmatch, prefer assault bots
+		if hasT2 and not self:HasOvermatch() then
+			return { category = "assault", priority = 5 }
+		end
+
 		return { category = counter, priority = 5 }
+	end
+
+	-- Tier 3: T2 baseline — when T2 is active and no specific counter, build assault
+	if self.ai.j4 and self.ai.j4.t2FactoryBuilt then
+		return { category = "assault", priority = 4 }
 	end
 
 	return nil
@@ -272,25 +307,11 @@ function J3Operations:Update()
 
 	-- Determine state based on overmatch
 	local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
-	local hasOvermatch = false
 	local armyMetal = self:GetArmyMetalValue()
 	local targetThreat = target and target.threat or 0
+	local hasOvermatch = self:HasOvermatch()
 
 	if self.armyCount >= MIN_ATTACK_SIZE then
-		if self.committedAttack then
-			-- Already committed to attack (patience expired) — stay attacking
-			hasOvermatch = true
-		elseif targetThreat > 0 then
-			-- Enemy observed: require metal overmatch
-			-- Discount commander threat (commanders are beatable with mass)
-			local comThreat = target and target.commander_threat or 0
-			local effectiveThreat = targetThreat - comThreat * COM_THREAT_DISCOUNT
-			hasOvermatch = (armyMetal >= effectiveThreat * OVERMATCH_RATIO)
-		else
-			-- No known armed enemy threat: attack toward target
-			hasOvermatch = true
-		end
-
 		-- Patience: if we've been defending too long, attack anyway
 		if not hasOvermatch and self.defendingSince > 0
 			and frame - self.defendingSince >= PATIENCE_FRAMES then
