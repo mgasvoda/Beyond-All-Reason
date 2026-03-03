@@ -271,21 +271,20 @@ function J2Intelligence:GenerateScoutWaypoints()
 	local mapSizeZ = Game.mapSizeZ
 
 	self.scoutWaypoints = {
+		-- Map center (most valuable scouting location)
+		{ x = mapSizeX * 0.5, z = mapSizeZ * 0.5 },
 		-- Map quadrant centers
 		{ x = mapSizeX * 0.25, z = mapSizeZ * 0.25 },
 		{ x = mapSizeX * 0.75, z = mapSizeZ * 0.25 },
 		{ x = mapSizeX * 0.75, z = mapSizeZ * 0.75 },
 		{ x = mapSizeX * 0.25, z = mapSizeZ * 0.75 },
-		-- Map center
-		{ x = mapSizeX * 0.5, z = mapSizeZ * 0.5 },
 	}
 
-	-- Add estimated enemy base as first priority waypoint
-	if self.estimatedEnemyBase then
-		table.insert(self.scoutWaypoints, 1, {
-			x = self.estimatedEnemyBase.x,
-			z = self.estimatedEnemyBase.z,
-		})
+	-- Add midpoint toward enemy (NOT the enemy base itself — scouts die there)
+	if self.estimatedEnemyBase and self.ai._initialized and self.ai.startPos then
+		local midX = (self.ai.startPos[1] + self.estimatedEnemyBase.x) * 0.5
+		local midZ = (self.ai.startPos[3] + self.estimatedEnemyBase.z) * 0.5
+		table.insert(self.scoutWaypoints, 1, { x = midX, z = midZ })
 	end
 end
 
@@ -470,6 +469,17 @@ function J2Intelligence:GetProductionNeed()
 	return nil
 end
 
+function J2Intelligence:GetBuildRequests()
+	local requests = {}
+	local pending = self.ai.j1 and self.ai.j1:GetPendingCount("scout") or 0
+	if self.scoutCount + pending < self.maxScouts then
+		requests[#requests + 1] = {
+			type = "t1_unit", priority = 8, unitCategory = "scout", source = "j2",
+		}
+	end
+	return requests
+end
+
 ------------------------------------------------------------------------
 -- Scout Management
 ------------------------------------------------------------------------
@@ -479,7 +489,35 @@ function J2Intelligence:SendScoutToExplore(uid)
 
 	-- Get or initialize waypoint index for this scout
 	local idx = self.scoutWaypointIdx[uid] or 1
-	local waypoint = self.scoutWaypoints[idx]
+	local waypoint = nil
+
+	-- Try each waypoint starting from current index, skip high-threat areas
+	for attempt = 1, #self.scoutWaypoints do
+		local wp = self.scoutWaypoints[idx]
+		if wp then
+			local cellIdx = self:PosToCell(wp.x, wp.z)
+			local areaThreat = self:GetAreaThreat(cellIdx)
+			if areaThreat < 200 then
+				waypoint = wp
+				break
+			end
+		end
+		idx = (idx % #self.scoutWaypoints) + 1
+	end
+
+	-- Fallback: if all waypoints are dangerous, pick the least threatening one
+	if not waypoint then
+		local bestThreat = math.huge
+		for i, wp in ipairs(self.scoutWaypoints) do
+			local cellIdx = self:PosToCell(wp.x, wp.z)
+			local areaThreat = self:GetAreaThreat(cellIdx)
+			if areaThreat < bestThreat then
+				bestThreat = areaThreat
+				waypoint = wp
+				idx = i
+			end
+		end
+	end
 
 	if not waypoint then
 		idx = 1
@@ -493,6 +531,52 @@ function J2Intelligence:SendScoutToExplore(uid)
 
 	-- CMD.MOVE = 10
 	self.ai:SendOrder(uid, 10, { waypoint.x, y, waypoint.z }, 0)
+end
+
+-- Check each scout for nearby threats and issue flee commands
+function J2Intelligence:ManageScoutSafety()
+	local DANGER_RADIUS_SQ = 800 * 800   -- flee if armed enemy within ~800 elmos
+	local SAFE_DISTANCE = 1200            -- run this far from nearest threat
+
+	for uid, _ in pairs(self.scoutIds) do
+		if spGetUnitDefID(uid) then
+			local sx, _, sz = spGetUnitPosition(uid)
+			if sx then
+				-- Find nearest armed enemy
+				local nearestDistSq = math.huge
+				local nearestX, nearestZ
+				for enemyId, data in pairs(self.enemyPositions) do
+					if data.isArmed then
+						local dx = data.x - sx
+						local dz = data.z - sz
+						local distSq = dx * dx + dz * dz
+						if distSq < nearestDistSq then
+							nearestDistSq = distSq
+							nearestX = data.x
+							nearestZ = data.z
+						end
+					end
+				end
+
+				if nearestDistSq < DANGER_RADIUS_SQ and nearestX then
+					-- Flee away from nearest threat
+					local dx = sx - nearestX
+					local dz = sz - nearestZ
+					local dist = math.sqrt(dx * dx + dz * dz)
+					if dist > 1 then
+						local fleeX = sx + (dx / dist) * SAFE_DISTANCE
+						local fleeZ = sz + (dz / dist) * SAFE_DISTANCE
+						-- Clamp to map bounds
+						fleeX = math.max(64, math.min(fleeX, Game.mapSizeX - 64))
+						fleeZ = math.max(64, math.min(fleeZ, Game.mapSizeZ - 64))
+						local fleeY = spGetGroundHeight(fleeX, fleeZ) or 0
+						-- CMD.MOVE = 10
+						self.ai:SendOrder(uid, 10, { fleeX, fleeY, fleeZ }, 0)
+					end
+				end
+			end
+		end
+	end
 end
 
 function J2Intelligence:ClaimScout(uid)
@@ -525,7 +609,10 @@ function J2Intelligence:Update()
 		end
 	end
 
-	-- Direct idle scouts to next waypoint
+	-- Flee scouts from nearby threats (overrides current orders if in danger)
+	self:ManageScoutSafety()
+
+	-- Direct idle scouts to next waypoint (threat-aware waypoint selection)
 	for uid, _ in pairs(self.scoutIds) do
 		if spGetUnitDefID(uid) then
 			local cmds = spGetUnitCommands(uid, 1)

@@ -8,6 +8,9 @@ J1Production = class(Module)
 
 local spGetGameFrame = Spring.GetGameFrame
 local spGetUnitDefID = Spring.GetUnitDefID
+local spGetUnitPosition = Spring.GetUnitPosition
+local spGetUnitCommands = Spring.GetUnitCommands
+local spGetTeamResources = Spring.GetTeamResources
 
 -- Archetype categories that count as combat (used in BuildUnit resolution)
 local COMBAT_ARCHETYPES = {
@@ -39,6 +42,7 @@ function J1Production:Init()
 	self.constructorDefId = nil -- best constructor unit discovered
 	self.pendingBuilds = { scout = 0, constructor = 0, t2_constructor = 0 }  -- in-production counts
 	self.unitToFactory = {}   -- {[unitId] = factoryId} maps in-construction units to their factory
+	self.lastBudgetLogFrame = 0
 
 	self.ai:Log("j1_init", {})
 end
@@ -157,6 +161,122 @@ function J1Production:AnalyzeFactory(factoryId, factoryDefId)
 end
 
 ------------------------------------------------------------------------
+-- Drain Calculation & Build Pools
+------------------------------------------------------------------------
+
+-- Calculate resource drain per second for building targetDefId at given buildSpeed
+function J1Production:CalculateDrain(targetDefId, totalBuildSpeed)
+	local def = UnitDefs[targetDefId]
+	if not def or not def.buildTime or def.buildTime <= 0 then return 0, 0 end
+	local metalPerSec = def.metalCost * totalBuildSpeed / def.buildTime
+	local energyPerSec = def.energyCost * totalBuildSpeed / def.buildTime
+	return metalPerSec, energyPerSec
+end
+
+-- Get total buildSpeed for a factory: its own + nearby nano turrets
+function J1Production:GetFactoryBuildPool(factoryId)
+	local factoryDefId = spGetUnitDefID(factoryId)
+	if not factoryDefId then return 0 end
+	local factoryDef = UnitDefs[factoryDefId]
+	local totalSpeed = factoryDef and factoryDef.buildSpeed or 0
+
+	local fx, _, fz = spGetUnitPosition(factoryId)
+	if not fx then return totalSpeed end
+
+	-- Find static builders (nano turrets) near this factory
+	for uid, data in pairs(self.ai.units.other) do
+		local def = data.defId and UnitDefs[data.defId]
+		if def and def.isBuilder and (not def.speed or def.speed == 0) and not def.isFactory then
+			local nx, _, nz = spGetUnitPosition(uid)
+			if nx then
+				local dx = nx - fx
+				local dz = nz - fz
+				local dist = math.sqrt(dx * dx + dz * dz)
+				-- Nano turrets assist if within their buildDistance of the factory
+				if dist <= (def.buildDistance or 0) then
+					totalSpeed = totalSpeed + (def.buildSpeed or 0)
+				end
+			end
+		end
+	end
+
+	return totalSpeed
+end
+
+-- Get buildSpeed for a single builder unit
+function J1Production:GetBuilderBuildSpeed(builderId)
+	local defId = spGetUnitDefID(builderId)
+	if not defId then return 0 end
+	local def = UnitDefs[defId]
+	return def and def.buildSpeed or 0
+end
+
+------------------------------------------------------------------------
+-- Committed Drain Accounting
+------------------------------------------------------------------------
+
+-- Calculate total resource drain from all active constructions
+function J1Production:AccountCommittedDrain()
+	local metalCommitted = 0
+	local energyCommitted = 0
+
+	-- Factories with active builds
+	for fid, fd in pairs(self.factories) do
+		if fd.pending and fd.currentBuildDefId and spGetUnitDefID(fid) then
+			local buildPool = self:GetFactoryBuildPool(fid)
+			local mDrain, eDrain = self:CalculateDrain(fd.currentBuildDefId, buildPool)
+			metalCommitted = metalCommitted + mDrain
+			energyCommitted = energyCommitted + eDrain
+		end
+	end
+
+	-- T1 constructors with active build commands
+	if self.ai.j4 then
+		for conId, conData in pairs(self.ai.j4.constructors) do
+			if spGetUnitDefID(conId) then
+				local cmds = spGetUnitCommands(conId, 1)
+				if cmds and #cmds > 0 and cmds[1].id and cmds[1].id < 0 then
+					local buildDefId = -cmds[1].id
+					local buildSpeed = self:GetBuilderBuildSpeed(conId)
+					local mDrain, eDrain = self:CalculateDrain(buildDefId, buildSpeed)
+					metalCommitted = metalCommitted + mDrain
+					energyCommitted = energyCommitted + eDrain
+				end
+			end
+		end
+
+		-- T2 constructors with active build commands
+		for conId, conData in pairs(self.ai.j4.t2Constructors) do
+			if spGetUnitDefID(conId) then
+				local cmds = spGetUnitCommands(conId, 1)
+				if cmds and #cmds > 0 and cmds[1].id and cmds[1].id < 0 then
+					local buildDefId = -cmds[1].id
+					local buildSpeed = self:GetBuilderBuildSpeed(conId)
+					local mDrain, eDrain = self:CalculateDrain(buildDefId, buildSpeed)
+					metalCommitted = metalCommitted + mDrain
+					energyCommitted = energyCommitted + eDrain
+				end
+			end
+		end
+
+		-- Commander with active build command
+		local comId = self.ai.j4.commanderId
+		if comId and spGetUnitDefID(comId) then
+			local cmds = spGetUnitCommands(comId, 1)
+			if cmds and #cmds > 0 and cmds[1].id and cmds[1].id < 0 then
+				local buildDefId = -cmds[1].id
+				local buildSpeed = self:GetBuilderBuildSpeed(comId)
+				local mDrain, eDrain = self:CalculateDrain(buildDefId, buildSpeed)
+				metalCommitted = metalCommitted + mDrain
+				energyCommitted = energyCommitted + eDrain
+			end
+		end
+	end
+
+	return { metal = metalCommitted, energy = energyCommitted }
+end
+
+------------------------------------------------------------------------
 -- Factory Production
 ------------------------------------------------------------------------
 
@@ -230,6 +350,7 @@ function J1Production:BuildUnit(factoryId, factoryData, category)
 	self.ai:SendOrder(factoryId, -unitDefId, { 0, 0, 0, 0 }, 0)
 	self.totalProduced = self.totalProduced + 1
 	factoryData.pending = true
+	factoryData.currentBuildDefId = unitDefId
 
 	-- Track pending builds for triage de-duplication
 	if category == "scout" or category == "constructor" or category == "t2_constructor" then
@@ -245,6 +366,189 @@ function J1Production:BuildUnit(factoryId, factoryData, category)
 end
 
 ------------------------------------------------------------------------
+-- Unified Resource Allocation
+------------------------------------------------------------------------
+
+-- Find an idle factory matching the required tech level for a unit type
+function J1Production:FindIdleFactory(unitType)
+	local requiredTech = (unitType == "t2_unit") and 2 or 1
+	for fid, fd in pairs(self.factories) do
+		if not fd.pending and spGetUnitDefID(fid) then
+			if unitType == "t2_unit" then
+				if fd.techLevel >= 2 then return fid, fd end
+			else
+				-- t1_unit: prefer T1 factories, but T2 can also build T1 units
+				if fd.techLevel < 2 then return fid, fd end
+			end
+		end
+	end
+	-- Fallback: t1_unit requests can use T2 factory if no T1 available
+	if unitType == "t1_unit" then
+		for fid, fd in pairs(self.factories) do
+			if not fd.pending and spGetUnitDefID(fid) then
+				return fid, fd
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- Estimate drain for a build request (returns 0,0 if no idle builder available)
+function J1Production:EstimateRequestDrain(req)
+	if req.type == "t1_unit" or req.type == "t2_unit" then
+		local fid, fd = self:FindIdleFactory(req.type)
+		if not fid then return 0, 0 end
+		local buildPool = self:GetFactoryBuildPool(fid)
+		-- Resolve the actual unit defId to calculate drain
+		local unitDefId = self:ResolveUnitDefIdForRequest(fd, req)
+		if not unitDefId then return 0, 0 end
+		return self:CalculateDrain(unitDefId, buildPool)
+	elseif req.type == "base_building" or req.type == "field_building" then
+		if not req.buildDefId then return 0, 0 end
+		local role = (req.type == "base_building") and "base" or "field"
+		local builderId = self.ai.j4 and self.ai.j4:FindIdleBuilder(role)
+		if not builderId then return 0, 0 end
+		local buildSpeed = self:GetBuilderBuildSpeed(builderId)
+		return self:CalculateDrain(req.buildDefId, buildSpeed)
+	end
+	return 0, 0
+end
+
+-- Resolve the unit defId a factory would build for a given request
+function J1Production:ResolveUnitDefIdForRequest(factoryData, req)
+	local category = req.unitCategory or "combat"
+	if category == "scout" then
+		return factoryData.scoutDefId or factoryData.combatDefId
+	elseif category == "constructor" then
+		return factoryData.constructorDefId
+	elseif category == "t2_constructor" then
+		if factoryData.techLevel < 2 then return nil end
+		return factoryData.constructorDefId
+	elseif COMBAT_ARCHETYPES[category] then
+		return self:ResolveCombatDefId(factoryData, category)
+	else
+		return factoryData.combatDefId or factoryData.scoutDefId
+	end
+end
+
+-- Core allocation: budget income across all concurrent builds
+function J1Production:RunAllocation()
+	-- 1. Budget
+	local mCur, mStor, mPull, mInc = spGetTeamResources(self.ai.id, "metal")
+	local eCur, eStor, ePull, eInc = spGetTeamResources(self.ai.id, "energy")
+	local availMetal = mInc or 0
+	local availEnergy = eInc or 0
+
+	-- 2. Committed drain (subtract active constructions)
+	local committed = self:AccountCommittedDrain()
+	availMetal = availMetal - committed.metal
+	availEnergy = availEnergy - committed.energy
+
+	-- Budget snapshot logging (every 300 frames / 10s)
+	local frame = spGetGameFrame()
+	if frame - self.lastBudgetLogFrame >= 300 then
+		self.lastBudgetLogFrame = frame
+		self.ai:Log("j1_budget_snapshot", {
+			metal_income = mInc or 0,
+			energy_income = eInc or 0,
+			metal_committed = committed.metal,
+			energy_committed = committed.energy,
+			metal_available = availMetal,
+			energy_available = availEnergy,
+		})
+	end
+
+	-- 3. Collect requests from all modules
+	local allRequests = {}
+	for _, module in ipairs({self.ai.j2, self.ai.j3, self.ai.j4}) do
+		if module and module.GetBuildRequests then
+			for _, req in ipairs(module:GetBuildRequests()) do
+				allRequests[#allRequests + 1] = req
+			end
+		end
+	end
+
+	if #allRequests == 0 then return {} end
+
+	-- 4. Sort by priority descending
+	table.sort(allRequests, function(a, b) return a.priority > b.priority end)
+
+	-- 5. Allocate: one per type, fit within budget
+	local allocated = {}
+	local approvedCount = 0
+	local deferred = {}  -- {[type] = highest-priority request rejected by budget}
+
+	for _, req in ipairs(allRequests) do
+		if not allocated[req.type] then
+			local mDrain, eDrain = self:EstimateRequestDrain(req)
+			-- Skip if no idle builder (drain = 0,0)
+			if mDrain > 0 or eDrain > 0 then
+				if mDrain <= availMetal and eDrain <= availEnergy then
+					req.metalDrain = mDrain
+					req.energyDrain = eDrain
+					allocated[req.type] = req
+					availMetal = availMetal - mDrain
+					availEnergy = availEnergy - eDrain
+					approvedCount = approvedCount + 1
+				elseif not deferred[req.type] then
+					-- Remember highest-priority request per type rejected by budget
+					deferred[req.type] = req
+				end
+			end
+		end
+		-- Stop early if all 4 types have an allocation
+		if approvedCount >= 4 then break end
+	end
+
+	-- Idle builder guarantee: if a type has an idle builder but no approved build,
+	-- force-approve the best deferred request. The engine handles resource stalls
+	-- gracefully (slows builds) and an idle builder is always worse than a slow one.
+	for buildType, req in pairs(deferred) do
+		if not allocated[buildType] then
+			allocated[buildType] = req
+			approvedCount = approvedCount + 1
+		end
+	end
+
+	-- 6. Log allocation results
+	self.ai:Log("j1_allocation", {
+		metal_income = mInc or 0,
+		energy_income = eInc or 0,
+		metal_committed = committed.metal,
+		energy_committed = committed.energy,
+		requests_total = #allRequests,
+		approved = approvedCount,
+	})
+
+	return allocated
+end
+
+-- Execute factory build for an approved unit request
+function J1Production:ExecuteFactoryBuild(req)
+	local fid, fd = self:FindIdleFactory(req.type)
+	if not fid or not fd then return end
+
+	local category = req.unitCategory or "combat"
+	-- Route t2_constructor only to T2 factories
+	if category == "t2_constructor" and fd.techLevel < 2 then return end
+
+	self:BuildUnit(fid, fd, category)
+end
+
+-- Execute all approved builds from allocation
+function J1Production:ExecuteApprovedBuilds(allocated)
+	for buildType, req in pairs(allocated) do
+		if buildType == "t1_unit" or buildType == "t2_unit" then
+			self:ExecuteFactoryBuild(req)
+		elseif buildType == "base_building" or buildType == "field_building" then
+			if self.ai.j4 then
+				self.ai.j4:ExecuteApprovedBuild(req)
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------
 -- Update (every 15 frames, offset 7)
 ------------------------------------------------------------------------
 
@@ -252,39 +556,16 @@ function J1Production:Update()
 	local frame = spGetGameFrame()
 	if frame % 15 ~= 7 then return end
 
-	-- Check if J4 wants factories paused for build power allocation
-	local shouldPause = self.ai.j4 and self.ai.j4:ShouldPauseFactory() or false
-
-	for factoryId, factoryData in pairs(self.factories) do
-		-- Verify factory is still alive
-		if not spGetUnitDefID(factoryId) then
-			self.factories[factoryId] = nil
-		elseif not factoryData.pending then
-			-- Check factory pause
-			if shouldPause then
-				self.ai:Log("j1_factory_paused", { factory_id = factoryId })
-			else
-				-- No pending build for this factory — decide what to build next
-				local bestNeed = self:GetBestProductionNeed()
-				if bestNeed then
-					-- Route t2_constructor only to T2 factories; T1 factories build combat
-					if bestNeed.category == "t2_constructor" and factoryData.techLevel < 2 then
-						self:BuildUnit(factoryId, factoryData, "combat")
-					else
-						self:BuildUnit(factoryId, factoryData, bestNeed.category)
-					end
-				else
-					-- Default production: T2 factories build assault, T1 build combat (raider)
-					if factoryData.techLevel >= 2 then
-						self:BuildUnit(factoryId, factoryData, "assault")
-					else
-						self:BuildUnit(factoryId, factoryData, "combat")
-					end
-				end
-			end
+	-- Clean up dead factories
+	for fid, fd in pairs(self.factories) do
+		if not spGetUnitDefID(fid) then
+			self.factories[fid] = nil
 		end
-		-- If pending, do nothing — wait for UnitBuilt to clear it
 	end
+
+	-- Run unified allocation (replaces old GetBestProductionNeed + ShouldPauseFactory)
+	local allocated = self:RunAllocation()
+	self:ExecuteApprovedBuilds(allocated)
 end
 
 ------------------------------------------------------------------------
@@ -319,6 +600,7 @@ function J1Production:UnitBuilt(unit, unitDefId, teamId)
 	local builderId = self.unitToFactory[uid]
 	if builderId and self.factories[builderId] then
 		self.factories[builderId].pending = false
+		self.factories[builderId].currentBuildDefId = nil
 	end
 	self.unitToFactory[uid] = nil
 

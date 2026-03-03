@@ -2,6 +2,7 @@
 -- Register J-staff modules following US military joint staff naming.
 -- Module load order matters: J4 (eco foundation) → J2 (intel) → J1 (production) → J3 (combat).
 
+shard_include("micro")
 shard_include("j4_logistics")
 shard_include("j2_intelligence")
 shard_include("j1_production")

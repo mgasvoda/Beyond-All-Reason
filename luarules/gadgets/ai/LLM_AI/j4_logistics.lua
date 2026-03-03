@@ -17,6 +17,54 @@ local spGetTeamResources = Spring.GetTeamResources
 -- Commander mex range limit (fraction of map diagonal)
 local COM_MEX_RANGE_FRACTION = 0.15
 
+-- Generate energy placement as compact 6x2 blocks with clear gaps between them
+-- spacing: distance between buildings within a block
+-- maxRadius: how far from center to place blocks
+-- minRadius: factory exclusion zone (block centers must be at least this far)
+local function GenerateEnergyBlockPositions(spacing, maxRadius, minRadius)
+	local BLOCK_COLS = 6
+	local BLOCK_ROWS = 2
+	local blockW = (BLOCK_COLS - 1) * spacing
+	local blockH = (BLOCK_ROWS - 1) * spacing
+	local gap = 150  -- elmo gap between blocks for unit paths
+
+	local stepX = blockW + gap
+	local stepZ = blockH + gap
+	local minRSq = minRadius * minRadius
+
+	-- Center the grid symmetrically around origin
+	local halfX = math.floor(maxRadius / stepX) * stepX
+	local halfZ = math.floor(maxRadius / stepZ) * stepZ
+
+	-- Collect block anchor points (centers of each 6x2 block)
+	local anchors = {}
+	for bx = -halfX, halfX, stepX do
+		for bz = -halfZ, halfZ, stepZ do
+			local distSq = bx * bx + bz * bz
+			if distSq >= minRSq then
+				anchors[#anchors + 1] = {bx, bz, distSq}
+			end
+		end
+	end
+	table.sort(anchors, function(a, b) return a[3] < b[3] end)
+
+	-- Expand each anchor into individual building positions (6 cols x 2 rows)
+	local positions = {}
+	for _, a in ipairs(anchors) do
+		local ox = a[1] - blockW * 0.5
+		local oz = a[2] - blockH * 0.5
+		for col = 0, BLOCK_COLS - 1 do
+			for row = 0, BLOCK_ROWS - 1 do
+				positions[#positions + 1] = {
+					math.floor(ox + col * spacing),
+					math.floor(oz + row * spacing),
+				}
+			end
+		end
+	end
+	return positions
+end
+
 -- T2 transition thresholds
 local T2_METAL_INCOME_THRESHOLD = 20  -- metal/s to trigger T2
 local T2_ATTACK_COOLDOWN = 900        -- 30s after combat unit loss before T2 is safe
@@ -85,6 +133,9 @@ function J4Logistics:Init()
 	self.energyStallFrames = 0    -- energy income < energy expense * 1.1
 	self.idleBuilderFrames = 0    -- constructor idle with no commands (excludes commander)
 
+	-- Cached energy placement grid (generated on first use)
+	self.energyOffsets = nil
+
 	self.ai:Log("j4_init", {})
 end
 
@@ -119,6 +170,123 @@ function J4Logistics:GetProductionNeed()
 end
 
 ------------------------------------------------------------------------
+-- Build Requests API (for unified allocation)
+------------------------------------------------------------------------
+
+function J4Logistics:GetBuildRequests()
+	local requests = {}
+	if not self.factoryBuilt then return requests end
+
+	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
+	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
+
+	-- T2 constructor need (when in build_constructor phase)
+	if self.t2Phase == "build_constructor" and self.t2ConstructorCount == 0 then
+		local pending = self.ai.j1 and self.ai.j1:GetPendingCount("t2_constructor") or 0
+		if pending == 0 then
+			requests[#requests + 1] = {
+				type = "t2_unit", priority = 7, unitCategory = "t2_constructor", source = "j4",
+			}
+		end
+	end
+
+	-- T1 constructor need
+	local pending = self.ai.j1 and self.ai.j1:GetPendingCount("constructor") or 0
+	local totalCons = self.constructorCount + pending
+	if totalCons == 0 then
+		requests[#requests + 1] = {
+			type = "t1_unit", priority = 7, unitCategory = "constructor", source = "j4",
+		}
+	else
+		local targetCons = math.min(3, math.max(1, math.floor((mInc or 0) / 4)))
+		if totalCons < targetCons then
+			requests[#requests + 1] = {
+				type = "t1_unit", priority = 7, unitCategory = "constructor", source = "j4",
+			}
+		end
+	end
+
+	-- Mex upgrade (base constructor task, T2 constructors only)
+	if self.mohoMexDefId and self:HasT1Mexes() and self.t2ConstructorCount > 0 then
+		requests[#requests + 1] = {
+			type = "base_building", priority = 8, buildDefId = self.mohoMexDefId,
+			taskName = "upgrade_mex", source = "j4",
+		}
+	end
+
+	-- Anti-nuke (base task, only if enemy has T2)
+	if self.antiNukeDefId and not self.antiNukeBuilt then
+		local enemyHasT2 = self.ai.j2 and self.ai.j2:EnemyHasT2()
+		if enemyHasT2 then
+			requests[#requests + 1] = {
+				type = "base_building", priority = 7, buildDefId = self.antiNukeDefId,
+				taskName = "build_anti_nuke", source = "j4",
+			}
+		end
+	end
+
+	-- Fusion reactor (base task, when energy tight or metal floating)
+	if self.fusionDefId then
+		local energyTight = eInc and eExp and eExp > 0 and eInc < eExp * 1.3
+		local metalFloating = mCur and mStor and mStor > 0 and mCur > mStor * 0.5
+		if energyTight or metalFloating then
+			requests[#requests + 1] = {
+				type = "base_building", priority = 6, buildDefId = self.fusionDefId,
+				taskName = "build_fusion", source = "j4",
+			}
+		end
+	end
+
+	-- Nano turret (base task, only when floating on both resources)
+	if self.nanoTurretDefId and not self.nanoTurretOrdered then
+		local metalFloating = mCur and mStor and mStor > 0 and mCur > mStor * 0.5
+		local energyFloating = eCur and eStor and eStor > 0 and eCur > eStor * 0.3
+			and eInc and eExp and eExp > 0 and eInc > eExp * 1.3
+		local mIncOk = mInc and mInc > (self.nanoTurretCount + 1) * 6
+		if metalFloating and energyFloating and mIncOk then
+			requests[#requests + 1] = {
+				type = "base_building", priority = 4, buildDefId = self.nanoTurretDefId,
+				taskName = "build_nano", source = "j4",
+			}
+		end
+	end
+
+	-- Energy stall fix (base task, high priority when actively stalling)
+	if self.energyDefId and eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		requests[#requests + 1] = {
+			type = "base_building", priority = 6, buildDefId = self.energyDefId,
+			taskName = "build_energy", source = "j4",
+		}
+	end
+
+	-- Energy (base task, filler — always requested at low priority)
+	if self.energyDefId then
+		requests[#requests + 1] = {
+			type = "base_building", priority = 2, buildDefId = self.energyDefId,
+			taskName = "build_energy", source = "j4",
+		}
+	end
+
+	-- Field mex (expand constructor task)
+	if self.mexDefId then
+		requests[#requests + 1] = {
+			type = "field_building", priority = 5, buildDefId = self.mexDefId,
+			taskName = "build_mex", source = "j4",
+		}
+	end
+
+	-- Field energy stall fix
+	if self.energyDefId and eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
+		requests[#requests + 1] = {
+			type = "field_building", priority = 6, buildDefId = self.energyDefId,
+			taskName = "build_energy", source = "j4",
+		}
+	end
+
+	return requests
+end
+
+------------------------------------------------------------------------
 -- Build Option Discovery
 ------------------------------------------------------------------------
 
@@ -126,7 +294,10 @@ function J4Logistics:DiscoverBuildOptions(comDefId)
 	local buildOptions = UnitDefs[comDefId].buildOptions
 	if not buildOptions then return end
 
-	local cheapestEnergyCost = math.huge
+	local cheapestSolarCost = math.huge
+	local cheapestWindCost = math.huge
+	local solarDefId = nil
+	local windDefId = nil
 
 	for _, optDefId in ipairs(buildOptions) do
 		local def = UnitDefs[optDefId]
@@ -143,29 +314,55 @@ function J4Logistics:DiscoverBuildOptions(comDefId)
 				self.factoryName = def.name
 			end
 
-			-- Energy: produces energy (via energyMake or negative energyUpkeep),
-			-- not a mex, not a factory, not mobile
+			-- Wind generator: variable energy based on wind speed
+			if def.windGenerator and def.windGenerator > 0
+				and not def.isFactory
+				and not (def.speed and def.speed > 0) then
+				local cost = def.metalCost or math.huge
+				if cost < cheapestWindCost then
+					cheapestWindCost = cost
+					windDefId = optDefId
+				end
+			end
+
+			-- Solar/static energy: fixed energy output, not a wind generator
 			local producesEnergy = (def.energyMake and def.energyMake > 0)
 				or (def.energyUpkeep and def.energyUpkeep < 0)
 			if producesEnergy
+				and not (def.windGenerator and def.windGenerator > 0)
 				and not (def.extractsMetal and def.extractsMetal > 0)
 				and not def.isFactory
 				and not (def.speed and def.speed > 0) then
-				-- Pick cheapest energy building (solar equivalent)
 				local cost = def.metalCost or math.huge
-				if cost < cheapestEnergyCost then
-					cheapestEnergyCost = cost
-					self.energyDefId = optDefId
-					self.energyName = def.name
+				if cost < cheapestSolarCost then
+					cheapestSolarCost = cost
+					solarDefId = optDefId
 				end
 			end
 		end
+	end
+
+	-- Choose energy type: wind if average wind speed > 14, else solar
+	local avgWind = ((Game.windMin or 0) + (Game.windMax or 0)) * 0.5
+	if windDefId and avgWind > 14 then
+		self.energyDefId = windDefId
+		self.energyName = UnitDefs[windDefId].name
+	elseif solarDefId then
+		self.energyDefId = solarDefId
+		self.energyName = UnitDefs[solarDefId].name
+	elseif windDefId then
+		-- Fallback to wind if no solar available
+		self.energyDefId = windDefId
+		self.energyName = UnitDefs[windDefId].name
 	end
 
 	self.ai:Log("j4_build_options", {
 		mex = self.mexName or "none",
 		energy = self.energyName or "none",
 		factory = self.factoryName or "none",
+		avg_wind = avgWind,
+		wind_unit = windDefId and UnitDefs[windDefId].name or "none",
+		solar_unit = solarDefId and UnitDefs[solarDefId].name or "none",
 	})
 end
 
@@ -174,21 +371,34 @@ end
 ------------------------------------------------------------------------
 
 -- Nearest mex spot (used during opening)
-function J4Logistics:FindNearestBuildableSpot(builderX, builderZ, maxRange)
+-- rangeCenter: optional {x, y, z} — if set, maxRange is measured from this
+--   point instead of from builderX/builderZ (prevents range drift)
+function J4Logistics:FindNearestBuildableSpot(builderX, builderZ, maxRange, rangeCenter)
 	local spots = self.ai.map:GetMetalSpots()
 	if not self.mexDefId or not spots then return nil end
 
 	local bestDist = math.huge
 	local bestSpot = nil
 	local maxRangeSq = maxRange and (maxRange * maxRange) or nil
+	local rcX = rangeCenter and rangeCenter[1] or builderX
+	local rcZ = rangeCenter and rangeCenter[3] or builderZ
 
 	for i = 1, #spots do
 		local spot = spots[i]
+		-- Distance from builder (for "nearest" ranking)
 		local dx = spot.x - builderX
 		local dz = spot.z - builderZ
 		local dist = dx * dx + dz * dz
 
-		if (not maxRangeSq or dist <= maxRangeSq) and dist < bestDist then
+		-- Distance from range center (for maxRange check)
+		local inRange = true
+		if maxRangeSq then
+			local rx = spot.x - rcX
+			local rz = spot.z - rcZ
+			inRange = (rx * rx + rz * rz) <= maxRangeSq
+		end
+
+		if inRange and dist < bestDist then
 			local bx, by, bz = spPos2BuildPos(self.mexDefId, spot.x, spot.y or 0, spot.z)
 			local canBuild = spTestBuildOrder(self.mexDefId, bx, by, bz, 0)
 			if canBuild and canBuild > 0 then
@@ -203,13 +413,17 @@ end
 
 -- Front-biased mex spot (used during expand phase)
 -- Prefers spots toward map center for metal command
-function J4Logistics:FindBestBuildableSpot(builderX, builderZ, maxRange)
+-- rangeCenter: optional {x, y, z} — if set, maxRange is measured from this
+--   point instead of from builderX/builderZ (prevents range drift)
+function J4Logistics:FindBestBuildableSpot(builderX, builderZ, maxRange, rangeCenter)
 	local spots = self.ai.map:GetMetalSpots()
 	if not self.mexDefId or not spots then return nil end
 
 	local mapCenterX = Game.mapSizeX * 0.5
 	local mapCenterZ = Game.mapSizeZ * 0.5
 	local frontBias = 0.3
+	local rcX = rangeCenter and rangeCenter[1] or builderX
+	local rcZ = rangeCenter and rangeCenter[3] or builderZ
 
 	-- Direction from builder to map center
 	local toCenterX = mapCenterX - builderX
@@ -229,7 +443,15 @@ function J4Logistics:FindBestBuildableSpot(builderX, builderZ, maxRange)
 		local dz = spot.z - builderZ
 		local dist = math.sqrt(dx * dx + dz * dz)
 
-		if dist > 1 and (not maxRange or dist <= maxRange) then
+		-- Range check against rangeCenter (not builder position)
+		local inRange = true
+		if maxRange then
+			local rx = spot.x - rcX
+			local rz = spot.z - rcZ
+			inRange = math.sqrt(rx * rx + rz * rz) <= maxRange
+		end
+
+		if dist > 1 and inRange then
 			local dirX = dx / dist
 			local dirZ = dz / dist
 			local dotProduct = dirX * toCenterX + dirZ * toCenterZ
@@ -260,18 +482,19 @@ function J4Logistics:BuildMexWith(builderId, useFrontBias)
 	local x, _, z = spGetUnitPosition(builderId)
 	if not x then return false end
 
-	-- Limit commander mex range to stay near base
+	-- Limit commander mex range: search from current position but measure
+	-- distance from START position so the range circle doesn't drift
 	local maxRange = nil
-	if builderId == self.commanderId then
+	if builderId == self.commanderId and self.ai._initialized and self.ai.startPos then
 		local mapDiag = math.sqrt(Game.mapSizeX * Game.mapSizeX + Game.mapSizeZ * Game.mapSizeZ)
 		maxRange = COM_MEX_RANGE_FRACTION * mapDiag
 	end
 
 	local spot
 	if useFrontBias then
-		spot = self:FindBestBuildableSpot(x, z, maxRange)
+		spot = self:FindBestBuildableSpot(x, z, maxRange, self.ai.startPos)
 	else
-		spot = self:FindNearestBuildableSpot(x, z, maxRange)
+		spot = self:FindNearestBuildableSpot(x, z, maxRange, self.ai.startPos)
 	end
 
 	if not spot then
@@ -293,6 +516,17 @@ end
 function J4Logistics:BuildEnergyWith(builderId)
 	if not builderId or not self.energyDefId then return false end
 
+	-- Generate block-based placement on first call (cached for this energy type)
+	if not self.energyOffsets then
+		local def = UnitDefs[self.energyDefId]
+		local isWind = def.windGenerator and def.windGenerator > 0
+		-- Wind turbines are small (~32 elmo footprint), solar is larger (~64 elmo)
+		local spacing = isWind and 56 or 96
+		-- Reserve 200 elmos around factory for nano turrets + unit exit paths
+		local factoryExclusion = 200
+		self.energyOffsets = GenerateEnergyBlockPositions(spacing, 640, factoryExclusion)
+	end
+
 	-- Anchor energy near the factory/base, not wherever the builder happens to be
 	local x, _, z
 	for fid, _ in pairs(self.ai.units.factories) do
@@ -307,22 +541,11 @@ function J4Logistics:BuildEnergyWith(builderId)
 	end
 	if not x then return false end
 
-	-- Build energy in a line extending away from base toward map center
-	local mapCenterX = Game.mapSizeX * 0.5
-	local mapCenterZ = Game.mapSizeZ * 0.5
-	local dirX = (mapCenterX - x) > 0 and 1 or -1
-	local dirZ = (mapCenterZ - z) > 0 and 1 or -1
-
-	local offsets = {
-		{dirX * 128, 0}, {dirX * 256, 0}, {dirX * 384, 0},
-		{0, dirZ * 128}, {0, dirZ * 256}, {0, dirZ * 384},
-		{dirX * 128, dirZ * 128}, {dirX * 256, dirZ * 128},
-		{-dirX * 128, 0}, {0, -dirZ * 128},
-	}
-
 	local bx, by, bz, canBuild
-	for _, off in ipairs(offsets) do
-		bx, by, bz = spPos2BuildPos(self.energyDefId, x + off[1], spGetGroundHeight(x + off[1], z + off[2]) or 0, z + off[2])
+	for _, off in ipairs(self.energyOffsets) do
+		local tx = x + off[1]
+		local tz = z + off[2]
+		bx, by, bz = spPos2BuildPos(self.energyDefId, tx, spGetGroundHeight(tx, tz) or 0, tz)
 		canBuild = spTestBuildOrder(self.energyDefId, bx, by, bz, 0)
 		if canBuild and canBuild > 0 then
 			break
@@ -754,39 +977,110 @@ function J4Logistics:AssignT2ConstructorTask(conId, conData)
 end
 
 ------------------------------------------------------------------------
--- Build Power Allocation
+-- Allocation Execution (called by J1)
 ------------------------------------------------------------------------
 
-function J4Logistics:ShouldPauseFactory()
-	-- Pause factory production when stalling AND T2 constructor is building high-cost project
-	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
-	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
-
-	local metalStalling = mInc and mExp and mExp > 0 and mInc < mExp * 0.9
-	local energyStalling = eInc and eExp and eExp > 0 and eInc < eExp * 0.9
-
-	if not (metalStalling or energyStalling) then return false end
-
-	-- Check if any T2 constructor is actively building a high-cost project
-	for conId, conData in pairs(self.t2Constructors) do
-		if conData.task == "build_fusion" or conData.task == "build_anti_nuke"
-			or conData.task == "upgrade_mex" then
-			local cmds = spGetUnitCommands(conId, 1)
-			if cmds and #cmds > 0 then
-				return true
+-- Find an idle builder for the given role ("base" or "field")
+function J4Logistics:FindIdleBuilder(role)
+	if role == "base" then
+		-- Try T2 constructors first (highest buildSpeed for base tasks)
+		for conId, conData in pairs(self.t2Constructors) do
+			if spGetUnitDefID(conId) then
+				local cmds = spGetUnitCommands(conId, 1)
+				if cmds and #cmds == 0 then
+					return conId
+				end
+			end
+		end
+		-- Then base_support T1 constructors
+		for conId, conData in pairs(self.constructors) do
+			if conData.role == "base_support" and conData.task ~= "build_t2_factory" then
+				if spGetUnitDefID(conId) then
+					local cmds = spGetUnitCommands(conId, 1)
+					if cmds and #cmds == 0 then
+						return conId
+					end
+				end
+			end
+		end
+		-- Then commander (if in expand phase and idle)
+		if self.buildPhase == "expand" and self.commanderId and spGetUnitDefID(self.commanderId) then
+			local cmds = spGetUnitCommands(self.commanderId, 1)
+			if cmds and #cmds == 0 then
+				return self.commanderId
+			end
+		end
+	elseif role == "field" then
+		-- Expand-role T1 constructors
+		for conId, conData in pairs(self.constructors) do
+			if conData.role == "expand" and conData.task ~= "build_t2_factory" then
+				if spGetUnitDefID(conId) then
+					local cmds = spGetUnitCommands(conId, 1)
+					if cmds and #cmds == 0 then
+						return conId
+					end
+				end
 			end
 		end
 	end
-	return false
+	return nil
+end
+
+-- Execute an approved build request from J1's allocation
+function J4Logistics:ExecuteApprovedBuild(req)
+	local role = (req.type == "base_building") and "base" or "field"
+	local builderId = self:FindIdleBuilder(role)
+	if not builderId then return end
+
+	local taskName = req.taskName
+	if taskName == "upgrade_mex" then
+		if self:UpgradeNextMex(builderId) then
+			self:SetBuilderTask(builderId, "upgrade_mex")
+		end
+	elseif taskName == "build_anti_nuke" then
+		if self:BuildStructureNearBase(builderId, self.antiNukeDefId, "j4_build_anti_nuke") then
+			self:SetBuilderTask(builderId, "build_anti_nuke")
+		end
+	elseif taskName == "build_fusion" then
+		if self:BuildStructureNearBase(builderId, self.fusionDefId, "j4_build_fusion") then
+			self:SetBuilderTask(builderId, "build_fusion")
+		end
+	elseif taskName == "build_nano" then
+		if self:BuildNanoTurretNearFactory(builderId) then
+			self:SetBuilderTask(builderId, "build_nano")
+		end
+	elseif taskName == "build_energy" then
+		if self:BuildEnergyWith(builderId) then
+			self:SetBuilderTask(builderId, "build_energy")
+		end
+	elseif taskName == "build_mex" then
+		if self:BuildMexWith(builderId, true) then
+			self:SetBuilderTask(builderId, "build_mex")
+		end
+	end
+end
+
+-- Set task on the appropriate builder data table
+function J4Logistics:SetBuilderTask(builderId, task)
+	if self.t2Constructors[builderId] then
+		self.t2Constructors[builderId].task = task
+	elseif self.constructors[builderId] then
+		self.constructors[builderId].task = task
+	end
+	-- Track commander allocation timing for ExpandEconomy fallback
+	if builderId == self.commanderId then
+		self.lastCommanderAllocFrame = spGetGameFrame()
+	end
+	self.ai:Log("j4_allocated_task", { builder_id = builderId, task = task })
 end
 
 ------------------------------------------------------------------------
--- Constructor Task Assignment
+-- Constructor Lifecycle Management
 ------------------------------------------------------------------------
 
-function J4Logistics:AssignConstructorTasks()
+-- Prune dead constructors and clear stale T2 factory builder tasks
+function J4Logistics:PruneDeadConstructors()
 	for conId, conData in pairs(self.constructors) do
-		-- Verify alive
 		if not spGetUnitDefID(conId) then
 			if conData.task == "build_nano" then
 				self.nanoTurretOrdered = false
@@ -794,106 +1088,24 @@ function J4Logistics:AssignConstructorTasks()
 			self.constructors[conId] = nil
 			self.constructorCount = self.constructorCount - 1
 		else
-			-- Skip constructors assigned to build T2 factory (managed by phase machine)
+			-- Clear T2 factory builder task if factory is done
 			if conData.task == "build_t2_factory" then
-				-- Only clear the task if the constructor is truly idle (order failed or completed)
 				local cmds = spGetUnitCommands(conId, 1)
 				if cmds and #cmds == 0 and self.t2FactoryBuilt then
 					conData.task = "idle"
 				end
-			else
-				-- Check if idle (no commands)
-				local cmds = spGetUnitCommands(conId, 1)
-				if cmds and #cmds == 0 then
-					self:AssignSingleConstructor(conId, conData)
-				end
-			end
-		end
-	end
-end
-
-function J4Logistics:AssignSingleConstructor(conId, conData)
-	local mCur, mStor, mPull, mInc, mExp = spGetTeamResources(self.ai.id, "metal")
-	local eCur, eStor, ePull, eInc, eExp = spGetTeamResources(self.ai.id, "energy")
-
-	if conData.role == "base_support" then
-		-- Base support: energy first, nano turrets only when floating
-		self:AssignBaseSupportTask(conId, conData, mCur, mStor, mInc, eCur, eStor, eInc, eExp)
-	else
-		-- Expand: mexes + fallback energy (goes outward)
-		self:AssignExpandTask(conId, conData, mCur, mStor, mInc, eCur, eStor, eInc, eExp)
-	end
-end
-
--- Base support constructor: energy is the default, nanos only when truly floating
-function J4Logistics:AssignBaseSupportTask(conId, conData, mCur, mStor, mInc, eCur, eStor, eInc, eExp)
-	-- Build nano turrets when floating on both metal and energy
-	if not self.nanoTurretOrdered and self.nanoTurretDefId then
-		local metalFloating = mCur and mStor and mStor > 0 and mCur > mStor * 0.5
-		local energyFloating = eCur and eStor and eStor > 0 and eCur > eStor * 0.3
-			and eInc and eExp and eExp > 0 and eInc > eExp * 1.3
-		local mIncOk = mInc and mInc > (self.nanoTurretCount + 1) * 6
-		if metalFloating and energyFloating and mIncOk then
-			if self:BuildNanoTurretNearFactory(conId) then
-				conData.task = "build_nano"
-				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_nano", role = "base_support" })
-				return
 			end
 		end
 	end
 
-	-- Default: build energy (base support constructor's primary job is eco infrastructure)
-	if self:BuildEnergyWith(conId) then
-		conData.task = "build_energy"
-		self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "base_support" })
-		return
-	end
-end
-
--- Expand constructor: mexes first, fallback to energy/nanos
-function J4Logistics:AssignExpandTask(conId, conData, mCur, mStor, mInc, eCur, eStor, eInc, eExp)
-	-- Priority 0: Build mexes (front-biased, goes outward)
-	if self:BuildMexWith(conId, true) then
-		conData.task = "build_mex"
-		self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_mex", role = "expand" })
-		return
-	end
-
-	-- Priority 1: Fix energy stall
-	if eInc and eExp and eExp > 0 and eInc < eExp * 1.1 then
-		if self:BuildEnergyWith(conId) then
-			conData.task = "build_energy"
-			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "expand" })
-			return
-		end
-	end
-
-	-- Priority 2: Build nano turret when floating on both resources
-	if not self.nanoTurretOrdered and self.nanoTurretDefId then
-		local metalFloating = mCur and mStor and mStor > 0 and mCur > mStor * 0.5
-		local energyFloating = eCur and eStor and eStor > 0 and eCur > eStor * 0.3
-			and eInc and eExp and eExp > 0 and eInc > eExp * 1.3
-		local mIncOk = mInc and mInc > (self.nanoTurretCount + 1) * 6
-		if metalFloating and energyFloating and mIncOk then
-			if self:BuildNanoTurretNearFactory(conId) then
-				conData.task = "build_nano"
-				self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_nano", role = "expand" })
-				return
-			end
-		end
-	end
-
-	-- Priority 3: Build energy if floating metal
-	if mCur and mStor and mStor > 0 and mCur > mStor * 0.7 then
-		if self:BuildEnergyWith(conId) then
-			conData.task = "build_energy"
-			self.ai:Log("j4_constructor_task", { unit_id = conId, task = "build_energy", role = "expand" })
-			return
+	-- Prune dead T2 constructors
+	for conId, conData in pairs(self.t2Constructors) do
+		if not spGetUnitDefID(conId) then
+			self.t2Constructors[conId] = nil
+			self.t2ConstructorCount = self.t2ConstructorCount - 1
 		end
 	end
 end
-
--- (Removed: ConstructorExpandEconomy — replaced by role-based AssignBaseSupportTask / AssignExpandTask)
 
 ------------------------------------------------------------------------
 -- Expand Economy (continuous after factory is built)
@@ -995,7 +1207,11 @@ function J4Logistics:Update()
 
 	-- Manage constructors (runs regardless of commander state)
 	if self.buildPhase == "expand" then
-		-- T2 phase state machine (runs before constructor assignment to reserve builders)
+		-- Prune dead constructors and clear stale tasks
+		self:PruneDeadConstructors()
+
+		-- T2 phase state machine (manages phase transitions; actual task assignment
+		-- for T2 constructors now goes through J1 allocation via GetBuildRequests)
 		if self.t2Phase == "none" then
 			if self:ShouldStartT2() then
 				self.t2Phase = "build_factory"
@@ -1028,14 +1244,13 @@ function J4Logistics:Update()
 					self.t2FactoryBuildPending = false
 				end
 			else
-				-- Find an idle T1 constructor to build T2 factory
+				-- Find an idle T1 constructor to build T2 factory (stays direct — special case)
 				for conId, conData in pairs(self.constructors) do
 					if spGetUnitDefID(conId) then
 						local cmds = spGetUnitCommands(conId, 1)
 						if cmds and #cmds == 0 then
 							if self:BuildStructureNearBase(conId, self.t2FactoryDefId, "j4_build_t2_factory") then
 								self.t2FactoryBuildPending = true
-
 								conData.task = "build_t2_factory"
 								break
 							end
@@ -1054,14 +1269,14 @@ function J4Logistics:Update()
 				end
 			end
 		elseif self.t2Phase == "build_constructor" then
-			-- J1 handles building T2 constructor via GetProductionNeed()
+			-- J1 handles building T2 constructor via GetBuildRequests()
 			if self.t2ConstructorReady then
 				self.t2Phase = "upgrade_mexes"
 				self.ai:Log("j4_t2_phase_advance", { phase = "upgrade_mexes" })
 			end
 		elseif self.t2Phase == "upgrade_mexes" then
 			if self.t2ConstructorCount > 0 then
-				self:AssignT2ConstructorTasks()
+				-- T2 constructor tasks now go through J1 allocation
 				if not self:HasT1Mexes() then
 					self.t2Phase = "t2_active"
 					self.ai:Log("j4_t2_phase_advance", { phase = "t2_active" })
@@ -1073,18 +1288,16 @@ function J4Logistics:Update()
 				self.ai:Log("j4_t2_phase_revert", { phase = "build_constructor" })
 			end
 		elseif self.t2Phase == "t2_active" then
-			if self.t2ConstructorCount > 0 then
-				self:AssignT2ConstructorTasks()
-			else
+			if self.t2ConstructorCount <= 0 then
 				-- All T2 constructors lost — revert to build_constructor
 				self.t2ConstructorReady = false
 				self.t2Phase = "build_constructor"
 				self.ai:Log("j4_t2_phase_revert", { phase = "build_constructor" })
 			end
+			-- T2 constructor tasks go through J1 allocation
 		end
 
-		-- Assign T1 constructor tasks (after T2 phase machine to respect reserved builders)
-		self:AssignConstructorTasks()
+		-- T1 constructor tasks now go through J1 allocation (no more AssignConstructorTasks here)
 	end
 
 	if not self.commanderId then return end
@@ -1125,7 +1338,15 @@ function J4Logistics:Update()
 			self:BuildFactory()
 		end
 	elseif self.buildPhase == "expand" then
-		self:ExpandEconomy()
+		-- Commander expand tasks now go through J1 allocation as "base" builder.
+		-- ExpandEconomy only runs as fallback when no allocation was made for the commander.
+		-- J1 runs at offset 7 (after J4 at offset 3), so the commander stays idle here
+		-- and gets assigned via ExecuteApprovedBuild from J1.
+		-- Fallback: if commander has been idle for 2+ cycles (30 frames), force a build.
+		if not self.lastCommanderAllocFrame then self.lastCommanderAllocFrame = 0 end
+		if frame - self.lastCommanderAllocFrame > 30 then
+			self:ExpandEconomy()
+		end
 	end
 end
 
@@ -1225,8 +1446,8 @@ function J4Logistics:UnitBuilt(unit, unitDefId, teamId)
 	end
 
 	-- Track constructor completion with role assignment
-	-- First constructor: base_support (energy + nanos, stays near base)
-	-- Additional constructors: expand (mexes, goes outward)
+	-- First constructor: expand (field — grab mexes for metal income ASAP)
+	-- Additional constructors: base_support (energy + nanos, stays near base)
 	-- Only track true constructors (no weapons) — some combat units like armspid have isBuilder
 	local isTrueConstructor = self.ai.units.constructors and self.ai.units.constructors[uid]
 		and (not def.weapons or #def.weapons == 0)
@@ -1244,8 +1465,8 @@ function J4Logistics:UnitBuilt(unit, unitDefId, teamId)
 				count = self.t2ConstructorCount,
 			})
 		else
-			-- T1 constructor
-			local role = self.constructorCount == 0 and "base_support" or "expand"
+			-- T1 constructor: first goes to field for mexes, rest support base
+			local role = self.constructorCount == 0 and "expand" or "base_support"
 			self.constructors[uid] = { defId = defId, task = "idle", targetId = nil, role = role }
 			self.constructorCount = self.constructorCount + 1
 			self.ai:Log("j4_constructor_ready", {
@@ -1303,8 +1524,12 @@ function J4Logistics:UnitDead(unit)
 		self.ai:Log("j4_t2_constructor_lost", { unit_id = uid, count = self.t2ConstructorCount })
 	end
 
-	-- Track combat unit deaths for T2 transition safety
+	-- Track combat unit deaths for T2 transition safety (exclude scouts —
+	-- scout deaths in enemy territory are expected and don't indicate a base threat)
 	if self.ai.units.mobile[uid] then
-		self.lastAttackFrame = spGetGameFrame()
+		local isScout = self.ai.j2 and self.ai.j2.scoutIds and self.ai.j2.scoutIds[uid]
+		if not isScout then
+			self.lastAttackFrame = spGetGameFrame()
+		end
 	end
 end

@@ -9,6 +9,7 @@ J3Operations = class(Module)
 local spGetGameFrame = Spring.GetGameFrame
 local spGetUnitDefID = Spring.GetUnitDefID
 local spGetUnitHealth = Spring.GetUnitHealth
+local spGetUnitPosition = Spring.GetUnitPosition
 local spGetGroundHeight = Spring.GetGroundHeight
 
 -- Overmatch constants
@@ -227,6 +228,56 @@ function J3Operations:GetProductionNeed()
 	return nil
 end
 
+function J3Operations:GetBuildRequests()
+	local requests = {}
+	if not self.ai.j2 then return requests end
+	local comp = self.ai.j2:GetEnemyComposition()
+	if not comp then return requests end
+
+	-- AA mixing when enemy has air (priority 6)
+	local airData = comp.air
+	if airData and airData.metal > 0 then
+		local ownAA = self:CountOwnAA()
+		local targetAA = math.max(1, math.ceil(self.armyCount / AA_RATIO))
+		if ownAA < targetAA then
+			requests[#requests + 1] = {
+				type = "t1_unit", priority = 6, unitCategory = "aa", source = "j3",
+			}
+		end
+	end
+
+	-- Ground counter (priority 5)
+	local counter, dominantArch = self:DetermineCounter()
+	if counter then
+		local hasT2 = self.ai.j4 and self.ai.j4.t2FactoryBuilt or false
+		if hasT2 and not self:HasOvermatch() then
+			requests[#requests + 1] = {
+				type = "t2_unit", priority = 5, unitCategory = "assault", source = "j3",
+			}
+		else
+			-- Use appropriate tech level for the counter
+			local unitType = hasT2 and "t2_unit" or "t1_unit"
+			requests[#requests + 1] = {
+				type = unitType, priority = 5, unitCategory = counter, source = "j3",
+			}
+		end
+	end
+
+	-- T2 baseline: when T2 is active and no specific counter, build assault
+	if self.ai.j4 and self.ai.j4.t2FactoryBuilt then
+		requests[#requests + 1] = {
+			type = "t2_unit", priority = 4, unitCategory = "assault", source = "j3",
+		}
+	end
+
+	-- Default combat fallback (lowest priority)
+	requests[#requests + 1] = {
+		type = "t1_unit", priority = 3, unitCategory = "combat", source = "j3",
+	}
+
+	return requests
+end
+
 ------------------------------------------------------------------------
 -- Positioning
 ------------------------------------------------------------------------
@@ -265,20 +316,21 @@ function J3Operations:IssueArmyOrders()
 	end
 	if #unitIds == 0 then return end
 
+	-- Determine target position
+	local targetPos
 	if self.state == "ATTACKING" then
 		local target = self.ai.j2 and self.ai.j2:GetBestAttackTarget()
 		if target then
-			-- CMD.FIGHT = 16 (attack-move to target position)
-			self.ai:SendGroupOrder(unitIds, 16, { target.x, target.y, target.z }, 0)
+			targetPos = target
 		end
 	else
-		-- DEFENDING: FIGHT-move to defense position (engage enemies encountered)
-		local pos = self:GetDefensePosition()
-		if pos then
-			-- CMD.FIGHT = 16 (attack-move, engages enemies on the way)
-			self.ai:SendGroupOrder(unitIds, 16, { pos.x, pos.y, pos.z }, 0)
-		end
+		targetPos = self:GetDefensePosition()
 	end
+
+	if not targetPos then return end
+
+	-- Delegate movement/formation to Micro
+	Micro.IssueFightOrders(self.ai, unitIds, targetPos)
 
 	self.lastOrderFrame = spGetGameFrame()
 
